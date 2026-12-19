@@ -22,15 +22,22 @@ pub enum Transport {
 }
 
 /// An image uploaded to the terminal, at the size it was uploaded at.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Image {
     pub id: u32,
     pub w: u32,
     pub h: u32,
+    /// Original-image rectangle `(x, y, w, h)` covered by this upload.
+    /// For a whole-image upload this is `(0, 0, orig_w, orig_h)`.
+    pub region: (u32, u32, u32, u32),
 }
 
 /// Ends a direct upload early; the terminal discards the incomplete image.
 pub const ABORT: &[u8] = b"\x1b_Gm=0,q=2;\x1b\\";
+
+/// A 1×1 black RGB PNG, base64-encoded, for querying `f=100` support.
+const PNG_1X1_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
 
 fn encode_path(path: &Path) -> String {
     STANDARD.encode(path.as_os_str().as_bytes())
@@ -46,6 +53,11 @@ pub fn query(out: &mut Vec<u8>, id: u32, file: Option<&Path>) {
             encode_path(p)
         ),
     };
+}
+
+/// Asks whether the terminal accepts PNG data (`f=100`) directly.
+pub fn query_png(out: &mut Vec<u8>, id: u32) {
+    let _ = write!(out, "\x1b_Gi={id},a=q,t=d,f=100;{PNG_1X1_B64}\x1b\\");
 }
 
 /// Directories a terminal may accept temporary files from. Terminals check
@@ -70,23 +82,31 @@ pub fn temp_path(dir: &Path, id: u32) -> PathBuf {
     ))
 }
 
-/// `format` is 24 (RGB) or 32 (RGBA).
+/// `format` is 24 (RGB), 32 (RGBA), or 100 (PNG).
 pub fn transmit_file(out: &mut Vec<u8>, id: u32, format: u32, w: u32, h: u32, path: &Path) {
-    let _ = write!(
-        out,
-        "\x1b_Ga=t,i={id},f={format},s={w},v={h},t=t,q=1;{}\x1b\\",
-        encode_path(path)
-    );
+    let _ = if format == 100 {
+        write!(
+            out,
+            "\x1b_Ga=t,i={id},f=100,t=t,q=1;{}\x1b\\",
+            encode_path(path)
+        )
+    } else {
+        write!(
+            out,
+            "\x1b_Ga=t,i={id},f={format},s={w},v={h},t=t,q=1;{}\x1b\\",
+            encode_path(path)
+        )
+    };
 }
 
-/// An image's pixels, ready to send.
+/// An image's pixels (or PNG bytes), ready to send.
 pub struct Payload {
-    /// 24 (RGB) or 32 (RGBA).
+    /// 24 (RGB), 32 (RGBA), or 100 (PNG).
     pub format: u32,
     pub w: u32,
     pub h: u32,
-    /// The pixels as they are, for a temporary file, or what `encode` made of
-    /// them, for a direct upload.
+    /// Raw pixels or PNG bytes for a temporary file, or base64-encoded data
+    /// (zlib-compressed when `format != 100`) for a direct upload.
     pub data: Vec<u8>,
     pub encoded: bool,
 }
@@ -104,10 +124,50 @@ impl Payload {
         }
     }
 
-    /// Turns raw pixels into a direct upload, for when a temporary file fails.
+    /// Builds a payload directly from a borrowed pixel slice, avoiding a copy
+    /// on direct uploads.
+    pub fn from_slice(format: u32, w: u32, h: u32, pixels: &[u8], transport: Transport) -> Payload {
+        let encoded = transport == Transport::Direct;
+        let data = if encoded {
+            encode(pixels)
+        } else {
+            pixels.to_vec()
+        };
+        Payload {
+            format,
+            w,
+            h,
+            data,
+            encoded,
+        }
+    }
+
+    /// Wraps an already-encoded PNG file (`f=100`) without re-compressing it.
+    pub fn new_png(w: u32, h: u32, png: Vec<u8>, transport: Transport) -> Payload {
+        let encoded = transport == Transport::Direct;
+        let data = if encoded {
+            STANDARD.encode(&png).into_bytes()
+        } else {
+            png
+        };
+        Payload {
+            format: 100,
+            w,
+            h,
+            data,
+            encoded,
+        }
+    }
+
+    /// Turns raw pixels or PNG bytes into a direct upload, for when a temporary
+    /// file fails.
     pub fn encode(&mut self) {
         if !self.encoded {
-            self.data = encode(&self.data);
+            self.data = if self.format == 100 {
+                STANDARD.encode(&self.data).into_bytes()
+            } else {
+                encode(&self.data)
+            };
             self.encoded = true;
         }
     }
@@ -131,10 +191,14 @@ pub fn direct_chunk(out: &mut Vec<u8>, id: u32, image: &Payload, offset: usize) 
     let more = (end < image.data.len()) as u8;
     let _ = if offset == 0 {
         let Payload { format, w, h, .. } = image;
-        write!(
-            out,
-            "\x1b_Ga=t,i={id},f={format},s={w},v={h},o=z,t=d,q=1,m={more};"
-        )
+        if *format == 100 {
+            write!(out, "\x1b_Ga=t,i={id},f=100,t=d,q=1,m={more};")
+        } else {
+            write!(
+                out,
+                "\x1b_Ga=t,i={id},f={format},s={w},v={h},o=z,t=d,q=1,m={more};"
+            )
+        }
     } else {
         write!(out, "\x1b_Gm={more},q=1;")
     };
@@ -143,18 +207,22 @@ pub fn direct_chunk(out: &mut Vec<u8>, id: u32, image: &Payload, offset: usize) 
     end
 }
 
-/// Shows `img` according to `pl`, whose source rectangle is in the pixels of
-/// the original `orig_w` × `orig_h` image. Replaces the image's previous placement.
-pub fn place(out: &mut Vec<u8>, img: &Image, pl: &Placement, orig_w: f64, orig_h: f64) {
-    let span = |start: f64, len: f64, scale: f64, size: u32| {
-        let a = (start * scale)
+/// Shows `img` according to `pl`, whose source rectangle is in original image
+/// pixels. Maps that rectangle into `img.region` and replaces `img`'s previous
+/// placement.
+pub fn place(out: &mut Vec<u8>, img: &Image, pl: &Placement) {
+    let (rx, ry, rw, rh) = img.region;
+    let span = |start: f64, len: f64, origin: u32, region_len: u32, size: u32| {
+        let scale = size as f64 / region_len.max(1) as f64;
+        let rel = start - origin as f64;
+        let a = (rel * scale)
             .round()
             .clamp(0.0, size.saturating_sub(1) as f64);
-        let b = ((start + len) * scale).round().clamp(a + 1.0, size as f64);
+        let b = ((rel + len) * scale).round().clamp(a + 1.0, size as f64);
         (a as u32, (b - a) as u32)
     };
-    let (x, w) = span(pl.src_x, pl.src_w, img.w as f64 / orig_w, img.w);
-    let (y, h) = span(pl.src_y, pl.src_h, img.h as f64 / orig_h, img.h);
+    let (x, w) = span(pl.src_x, pl.src_w, rx, rw, img.w);
+    let (y, h) = span(pl.src_y, pl.src_h, ry, rh, img.h);
     let _ = write!(
         out,
         "\x1b[{};{}H\x1b_Ga=p,i={},p=1,x={x},y={y},w={w},h={h},c={},r={},X={},Y={},C=1,q=1\x1b\\",
@@ -235,6 +303,7 @@ mod tests {
             id: 9,
             w: 1000,
             h: 500,
+            region: (0, 0, 4000, 2000),
         };
         let pl = Placement {
             col: 0,
@@ -249,11 +318,73 @@ mod tests {
             src_h: 1000.0,
         };
         let mut out = Vec::new();
-        place(&mut out, &img, &pl, 4000.0, 2000.0);
+        place(&mut out, &img, &pl);
         let s = String::from_utf8(out).unwrap();
         assert_eq!(
             s,
             "\x1b[3;1H\x1b_Ga=p,i=9,p=1,x=250,y=0,w=500,h=250,c=80,r=20,X=0,Y=4,C=1,q=1\x1b\\"
         );
+    }
+
+    #[test]
+    fn placement_maps_into_a_cropped_region() {
+        let img = Image {
+            id: 11,
+            w: 1200,
+            h: 2000,
+            region: (0, 3000, 1200, 2000),
+        };
+        let pl = Placement {
+            col: 0,
+            row: 0,
+            x_off: 0,
+            y_off: 0,
+            cols: 100,
+            rows: 40,
+            src_x: 100.0,
+            src_y: 3400.0,
+            src_w: 1000.0,
+            src_h: 800.0,
+        };
+        let mut out = Vec::new();
+        place(&mut out, &img, &pl);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(
+            s,
+            "\x1b[1;1H\x1b_Ga=p,i=11,p=1,x=100,y=400,w=1000,h=800,c=100,r=40,X=0,Y=0,C=1,q=1\x1b\\"
+        );
+    }
+
+    #[test]
+    fn png_query_and_payload_use_format_100_without_zlib() {
+        let raw_png = STANDARD.decode(PNG_1X1_B64).unwrap();
+        let decoded =
+            image::load_from_memory_with_format(&raw_png, image::ImageFormat::Png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
+
+        let mut q = Vec::new();
+        query_png(&mut q, 3);
+        let q = String::from_utf8(q).unwrap();
+        assert!(q.starts_with("\x1b_Gi=3,a=q,t=d,f=100;"));
+        assert!(q.ends_with("\x1b\\"));
+
+        let direct = Payload::new_png(1, 1, raw_png.clone(), Transport::Direct);
+        let mut chunk = Vec::new();
+        assert_eq!(direct_chunk(&mut chunk, 7, &direct, 0), direct.data.len());
+        let s = String::from_utf8(chunk).unwrap();
+        assert!(s.starts_with("\x1b_Ga=t,i=7,f=100,t=d,q=1,m=0;"));
+        assert!(!s.contains("o=z"));
+        assert!(!s.contains(",s="));
+
+        let mut file_payload = Payload::new_png(1, 1, raw_png.clone(), Transport::TempFile);
+        assert_eq!(file_payload.data, raw_png);
+        file_payload.encode();
+        assert_eq!(file_payload.data, direct.data);
+
+        let mut cmd = Vec::new();
+        transmit_file(&mut cmd, 8, 100, 1, 1, Path::new("/tmp/x"));
+        let cmd = String::from_utf8(cmd).unwrap();
+        assert!(cmd.starts_with("\x1b_Ga=t,i=8,f=100,t=t,q=1;"));
+        assert!(!cmd.contains(",s="));
     }
 }
