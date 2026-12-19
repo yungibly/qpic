@@ -854,3 +854,171 @@ fn oversized_tall_screenshot_loads_cropped_region_on_zoom() {
     term.press(b"q");
     assert!(term.finish().0.success());
 }
+
+#[test]
+fn grid_contact_sheet_navigates_opens_and_returns_with_escape() {
+    let dir = folder("grid-view");
+    plain_images(&dir, 6);
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "--grid", "."], None);
+    // Six images in a 3×2 grid upload only two row strips, not six full images.
+    term.wait_for("both grid rows uploaded", |seen| {
+        status(seen).contains("01.png") && status(seen).contains("grid") && uploads(seen).len() >= 2
+    });
+    let strips = uploads(&term.seen()).len();
+    assert_eq!(strips, 2, "expected 2 composited row strips for 6 images");
+
+    // Moving selection inside the grid updates text labels without uploading again.
+    term.press(RIGHT);
+    term.wait_for("02.png selected in grid", |seen| {
+        status(seen).contains("02.png") && status(seen).contains("2/6")
+    });
+    assert_eq!(uploads(&term.seen()).len(), strips);
+
+    // Enter opens the selected tile in single view, and Esc returns to the grid.
+    term.press(b"\r");
+    term.wait_for_image("02.png");
+    assert!(uploads(&term.seen()).contains(&(1202, 800)));
+
+    term.press(b"\x1b");
+    term.wait_for("returned to grid view", |seen| {
+        status(seen).contains("02.png") && status(seen).contains("grid")
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn zoom_lock_preserves_zoom_across_images_and_zero_resets() {
+    let dir = folder("zoom-lock");
+    for n in 1..=2 {
+        let img = image::RgbImage::from_pixel(2000, 1200, image::Rgb([n * 40, 80, 120]));
+        img.save(dir.join(format!("{n:02}.png"))).unwrap();
+    }
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "."], None);
+    term.wait_for_image("01.png");
+
+    // Jump to 100% zoom and lock it.
+    term.press(b"1z");
+    term.wait_for("100% zoom locked", |seen| {
+        let bar = status(seen);
+        bar.contains("01.png") && bar.contains("100%") && bar.contains("[lock]")
+    });
+
+    // Next image preserves 100% zoom instead of resetting to fit (~60%).
+    term.press(b"n");
+    term.wait_for("02.png opened at 100% zoom", |seen| {
+        let bar = status(seen);
+        bar.contains("02.png")
+            && bar.contains("100%")
+            && bar.contains("[lock]")
+            && !bar.contains("loading")
+    });
+
+    // Pressing 0 resets back to fit.
+    term.press(b"0");
+    term.wait_for("zoom reset to fit", |seen| {
+        let bar = status(seen);
+        bar.contains("02.png") && bar.contains("60%")
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn yank_copies_path_via_osc52_and_reload_reloads_modified_file() {
+    let dir = folder("yank-reload");
+    plain_images(&dir, 1);
+    let path = dir.join("01.png");
+    let mut term = Terminal::start(dir.clone(), &["--mode", "kitty", "01.png"], None);
+    term.wait_for_image("01.png");
+
+    term.press(b"y");
+    let abs = std::fs::canonicalize(&path).unwrap();
+    let expected = format!(
+        "\x1b]52;c;{}\x1b\\",
+        base64::engine::general_purpose::STANDARD.encode(abs.to_string_lossy().as_bytes())
+    );
+    term.wait_for("OSC 52 clipboard sequence", |seen| {
+        find(seen, expected.as_bytes()).is_some() && status(seen).contains("copied path")
+    });
+
+    // Overwrite 01.png with a wider image and press r to reload in place.
+    let img = image::RgbImage::from_pixel(1280, 800, image::Rgb([180, 50, 50]));
+    img.save(&path).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    term.press(b"r");
+    term.wait_for("reloaded 1280x800 image", |seen| {
+        let bar = status(seen);
+        bar.contains("01.png   1280×800") && !bar.contains("loading")
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn captions_and_duplicate_names_show_in_status_bar() {
+    let dir = folder("captions");
+    std::fs::create_dir_all(dir.join("before")).unwrap();
+    std::fs::create_dir_all(dir.join("after")).unwrap();
+    let img = image::RgbImage::from_pixel(400, 300, image::Rgb([40, 100, 180]));
+    img.save(dir.join("before/login.png")).unwrap();
+    img.save(dir.join("after/login.png")).unwrap();
+
+    let list = b"before/login.png\tBefore header fix\nafter/login.png\tAfter header fix\n";
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "-"], Some(list));
+    term.wait_for("disambiguated name and caption", |seen| {
+        let bar = status(seen);
+        bar.contains("before/login.png") && bar.contains("Before header fix") && bar.contains('×')
+    });
+
+    term.press(RIGHT);
+    term.wait_for("second disambiguated name and caption", |seen| {
+        let bar = status(seen);
+        bar.contains("after/login.png") && bar.contains("After header fix") && bar.contains('×')
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn sort_flag_and_key_reorder_images() {
+    let dir = folder("sort");
+    plain_images(&dir, 2);
+    let base = std::time::SystemTime::now();
+    File::options()
+        .write(true)
+        .open(dir.join("01.png"))
+        .unwrap()
+        .set_modified(base)
+        .unwrap();
+    File::options()
+        .write(true)
+        .open(dir.join("02.png"))
+        .unwrap()
+        .set_modified(base + Duration::from_secs(10))
+        .unwrap();
+
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "--sort", "newest", "."], None);
+    term.wait_for_image("02.png");
+    assert!(status(&term.seen()).contains("1/2"));
+
+    // Cycling sort moves newest -> oldest while keeping 02.png selected (now 2/2).
+    term.press(b"s");
+    term.wait_for("re-sorted to oldest", |seen| {
+        let bar = status(seen);
+        bar.contains("02.png") && bar.contains("2/2") && bar.contains("sorted: oldest")
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}

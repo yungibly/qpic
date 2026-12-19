@@ -75,6 +75,35 @@ impl View {
         v
     }
 
+    /// Copies zoom and pan from `other` onto a new image of size `(w, h)`.
+    /// Same-size images keep exact pixel offsets for blink-comparing; different
+    /// sizes keep the zoom level and relative center point, clamped in bounds.
+    pub fn preserved(w: u32, h: u32, grid: Grid, other: &View) -> View {
+        let mut v = View::new(w, h, grid);
+        match other.mode {
+            Mode::BestFit | Mode::Fit => {
+                v.set_mode(other.mode);
+            }
+            Mode::Free => {
+                v.mode = Mode::Free;
+                v.zoom = other.zoom.clamp(v.min_zoom(), v.max_zoom());
+                if (other.img_w - v.img_w).abs() < 0.5 && (other.img_h - v.img_h).abs() < 0.5 {
+                    v.ox = other.ox;
+                    v.oy = other.oy;
+                } else {
+                    let (cx, cy) =
+                        other.to_image(other.grid.width() / 2.0, other.grid.height() / 2.0);
+                    let rx = (cx / other.img_w.max(1.0)).clamp(0.0, 1.0);
+                    let ry = (cy / other.img_h.max(1.0)).clamp(0.0, 1.0);
+                    v.ox = rx * v.img_w - grid.width() / 2.0 / v.zoom;
+                    v.oy = ry * v.img_h - grid.height() / 2.0 / v.zoom;
+                }
+                v.clamp();
+            }
+        }
+        v
+    }
+
     pub fn fit_zoom(&self) -> f64 {
         (self.grid.width() / self.img_w)
             .min(self.grid.height() / self.img_h)
@@ -311,5 +340,24 @@ mod tests {
         });
         let c2 = v.to_image(250.0, 200.0);
         assert!(close(c.0, c2.0) && close(c.1, c2.1));
+    }
+
+    #[test]
+    fn preserved_keeps_exact_pan_on_same_size_and_relative_center_on_different_size() {
+        let mut a = View::new(2000, 1000, GRID);
+        a.zoom_to(2.0, 500.0, 400.0);
+        a.pan_by(-120.0, -80.0);
+
+        let same = View::preserved(2000, 1000, GRID, &a);
+        assert!(close(same.zoom, a.zoom));
+        assert!(close(same.ox, a.ox));
+        assert!(close(same.oy, a.oy));
+
+        let bigger = View::preserved(4000, 2000, GRID, &a);
+        assert!(close(bigger.zoom, a.zoom));
+        let ca = a.to_image(GRID.width() / 2.0, GRID.height() / 2.0);
+        let cb = bigger.to_image(GRID.width() / 2.0, GRID.height() / 2.0);
+        assert!((ca.0 / 2000.0 - cb.0 / 4000.0).abs() < 1e-3);
+        assert!((ca.1 / 1000.0 - cb.1 / 2000.0).abs() < 1e-3);
     }
 }

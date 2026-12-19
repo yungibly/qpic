@@ -1,24 +1,49 @@
 //! The viewer: probing the terminal, the event loop, and drawing.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use crate::blocks::{self, Cell, Pyramid};
+use crate::files::{self, Item, SortOrder};
+use crate::grid::Layout as GridLayout;
 use crate::input::{Button, Event, Key, Mouse, MouseKind, Parser};
 use crate::kitty::{self, Payload, Transport};
-use crate::loader::{Form, Loader, Reply, Request};
+use crate::loader::{Form, GridRowRequest, Loader, Reply, Request};
 use crate::term::{self, Tty};
 use crate::view::{Grid, Mode, Placement, View};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawMode {
+    #[default]
     Auto,
     Kitty,
     Blocks,
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub mode: DrawMode,
+    pub grid: bool,
+    pub sort: SortOrder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Single,
+    Grid,
+}
+
+/// How long transient status notices (such as "copied path") stay visible.
+const NOTICE_TTL: Duration = Duration::from_secs(2);
+/// Maximum cached composited grid rows kept in memory / terminal storage.
+const MAX_GRID_ROWS: usize = 16;
 
 const KEY_ZOOM: f64 = 1.25;
 const WHEEL_ZOOM: f64 = 1.12;
@@ -58,18 +83,20 @@ const RETRIES: u8 = 3;
 const TEMP_FILE_GRACE: Duration = Duration::from_secs(30);
 
 const HELP: &[(&str, &str)] = &[
-    ("Scroll wheel", "Zoom at the pointer"),
+    ("Scroll wheel", "Zoom at pointer (scroll in grid)"),
     ("Drag", "Pan"),
     ("Double-click", "Toggle 100% and fit"),
-    ("+  -", "Zoom in, zoom out"),
-    ("0", "Fit large images in the window"),
-    ("f", "Fill the window"),
-    ("1", "Actual size"),
-    ("Arrows  h j k l", "Pan"),
+    ("+  -  0  1  f", "Zoom in/out, fit, 100%, fill"),
+    ("z", "Lock zoom and pan across images"),
+    ("Tab", "Toggle grid and single view"),
+    ("Arrows  h j k l", "Pan or move in grid view"),
     ("n  p  Space", "Next, previous image"),
     ("Home  End", "First, last image"),
+    ("r", "Reload image or grid"),
+    ("y", "Copy image path to clipboard"),
+    ("s", "Cycle sort (name, newest, oldest)"),
     ("i", "Show or hide the status bar"),
-    ("q  Esc", "Quit"),
+    ("q  Esc", "Quit (Esc returns to grid)"),
 ];
 
 #[derive(Default, Debug)]
@@ -208,6 +235,32 @@ struct ReadyPrefetch {
     image: Payload,
 }
 
+enum GridRowHeld {
+    Kitty(kitty::Image),
+    Blocks(Pyramid),
+}
+
+impl GridRowHeld {
+    fn bytes(&self) -> u64 {
+        match self {
+            GridRowHeld::Kitty(img) => img.w as u64 * img.h as u64 * 4,
+            GridRowHeld::Blocks(p) => p.bytes(),
+        }
+    }
+
+    fn kitty_id(&self) -> Option<u32> {
+        match self {
+            GridRowHeld::Kitty(img) => Some(img.id),
+            GridRowHeld::Blocks(_) => None,
+        }
+    }
+}
+
+struct GridRowEntry {
+    row: usize,
+    held: GridRowHeld,
+}
+
 #[derive(Clone, Copy)]
 enum UploadTarget {
     Current {
@@ -216,6 +269,9 @@ enum UploadTarget {
     Prefetch {
         index: usize,
         modified: Option<SystemTime>,
+    },
+    GridRow {
+        row: usize,
     },
 }
 
@@ -245,15 +301,15 @@ impl Upload {
     }
 }
 
-pub fn run(files: Vec<PathBuf>, start: usize, mode: DrawMode) -> Result<(), String> {
+pub fn run(items: Vec<Item>, start: usize, options: Options) -> Result<(), String> {
     let tty = Tty::open().map_err(|e| format!("can't use the terminal: {e}"))?;
     term::install_panic_hook();
     let loader = tty
         .waker()
         .and_then(Loader::start)
         .map_err(|e| format!("can't start loading images: {e}"))?;
-    let mut app = App::new(tty, loader, files, start);
-    let result = app.run(mode);
+    let mut app = App::new(tty, loader, items, start, options.grid, options.sort);
+    let result = app.run(options.mode);
     app.shutdown();
     result.map_err(|e| e.to_string())
 }
@@ -267,9 +323,25 @@ struct App {
     pending: VecDeque<Event>,
     out: Vec<u8>,
     backend: Backend,
-    files: Vec<PathBuf>,
+    items: Vec<Item>,
+    /// Short display names for `items`, disambiguating duplicate basenames.
+    names: Vec<String>,
+    /// Active sort order (for cycling with `s`).
+    sort: SortOrder,
     /// The selected image: the one the status bar names.
     index: usize,
+    view_mode: ViewMode,
+    /// True when the user started in grid mode or opened the current image
+    /// from the grid, so `Esc` returns to the grid rather than quitting.
+    opened_from_grid: bool,
+    grid_layout: GridLayout,
+    grid_scroll: usize,
+    /// Cached composited grid rows, least recently used first.
+    grid_rows: Vec<GridRowEntry>,
+    /// Currently placed grid row strips: `grid_row -> (kitty_id, vis_row)`.
+    grid_placed: HashMap<usize, (u32, usize)>,
+    /// Grid row currently being composited by the loader: `(serial, grid_row)`.
+    grid_loading: Option<(u64, usize)>,
     picture: Picture,
     loader: Loader,
     /// The serial of the last request made of the loader.
@@ -293,6 +365,8 @@ struct App {
     prefetch_failed: HashSet<usize>,
     /// When to check whether zooming/panning needs a higher-resolution load.
     zoom_upgrade_at: Option<Instant>,
+    /// Whether switching images keeps the current zoom and pan.
+    zoom_locked: bool,
     /// Prepared images on their way to the terminal, the first of them in part.
     uploads: VecDeque<Upload>,
     /// The status bar as last drawn, so that it is only redrawn when it changes.
@@ -313,6 +387,8 @@ struct App {
     status: bool,
     help: bool,
     message: Option<String>,
+    /// Short-lived confirmation message (e.g. "copied path") with expiry.
+    notice: Option<(String, Instant)>,
     drag: Option<(f64, f64)>,
     last_click: Option<(Instant, f64, f64)>,
     sgr_pixels: bool,
@@ -330,7 +406,14 @@ struct App {
 }
 
 impl App {
-    fn new(tty: Tty, loader: Loader, files: Vec<PathBuf>, index: usize) -> App {
+    fn new(
+        tty: Tty,
+        loader: Loader,
+        items: Vec<Item>,
+        index: usize,
+        start_grid: bool,
+        sort: SortOrder,
+    ) -> App {
         let grid = Grid {
             cols: 80,
             rows: 23,
@@ -345,6 +428,8 @@ impl App {
                 .ok()
         });
         let prefetch_enabled = std::env::var("QPIC_PREFETCH").as_deref() != Ok("0");
+        let names = files::display_names(&items);
+        let grid_layout = GridLayout::compute(grid, items.len());
         App {
             tty,
             parser: Parser::default(),
@@ -355,8 +440,21 @@ impl App {
                 truecolor: true,
                 prev: Vec::new(),
             },
-            files,
+            items,
+            names,
+            sort,
             index,
+            view_mode: if start_grid {
+                ViewMode::Grid
+            } else {
+                ViewMode::Single
+            },
+            opened_from_grid: start_grid,
+            grid_layout,
+            grid_scroll: 0,
+            grid_rows: Vec::new(),
+            grid_placed: HashMap::new(),
+            grid_loading: None,
             picture: Picture::Empty,
             loader,
             serial: 0,
@@ -370,6 +468,7 @@ impl App {
             ready_prefetch: None,
             prefetch_failed: HashSet::new(),
             zoom_upgrade_at: None,
+            zoom_locked: false,
             uploads: VecDeque::new(),
             last_status: String::new(),
             cache: Vec::new(),
@@ -384,6 +483,7 @@ impl App {
             status: true,
             help: false,
             message: None,
+            notice: None,
             drag: None,
             last_click: None,
             sgr_pixels: false,
@@ -464,7 +564,12 @@ impl App {
             (self.cw, self.ch) = (w / size.cols.max(1) as f64, h / size.rows.max(1) as f64);
         }
         self.update_size();
-        self.start_load();
+        if self.view_mode == ViewMode::Grid {
+            self.grid_scroll = self.grid_layout.ensure_visible(self.index, 0);
+            self.step_grid_load();
+        } else {
+            self.start_load();
+        }
         self.main_loop()
     }
 
@@ -561,6 +666,14 @@ impl App {
             self.out.extend_from_slice(b"\x1b[16t");
         }
         self.view.set_grid(self.image_grid());
+        let new_layout = GridLayout::compute(self.image_grid(), self.items.len());
+        if new_layout != self.grid_layout {
+            self.grid_layout = new_layout;
+            self.clear_grid_cache();
+        }
+        self.grid_scroll = self
+            .grid_layout
+            .ensure_visible(self.index, self.grid_scroll);
         self.clear = true;
         self.dirty = true;
     }
@@ -591,19 +704,35 @@ impl App {
                 self.schedule_zoom_upgrade();
             }
             self.take_replies();
-            if self.load_at.is_some_and(|at| at <= Instant::now()) {
-                self.start_load();
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|(_, until)| *until <= Instant::now())
+            {
+                self.notice = None;
+                self.dirty = true;
             }
-            if self.zoom_upgrade_at.is_some_and(|at| at <= Instant::now()) {
-                self.zoom_upgrade_at = None;
-                self.maybe_upgrade_zoom();
+            if self.view_mode == ViewMode::Grid {
+                self.step_grid_load();
+            } else {
+                if self.load_at.is_some_and(|at| at <= Instant::now()) {
+                    self.start_load();
+                }
+                if self.zoom_upgrade_at.is_some_and(|at| at <= Instant::now()) {
+                    self.zoom_upgrade_at = None;
+                    self.maybe_upgrade_zoom();
+                }
+                self.step_prefetch();
             }
-            self.step_prefetch();
             // An upload goes a piece per turn of this loop, which looks for
             // input in between without waiting for any.
             let mut sending = self.send_some()?;
             if !sending {
-                self.step_prefetch();
+                if self.view_mode == ViewMode::Grid {
+                    self.step_grid_load();
+                } else {
+                    self.step_prefetch();
+                }
                 sending = !self.uploads.is_empty();
             }
             self.draw()?;
@@ -622,10 +751,14 @@ impl App {
                 if let Some(at) = self.zoom_upgrade_at {
                     consider(at.saturating_duration_since(now));
                 }
+                if let Some((_, until)) = &self.notice {
+                    consider(until.saturating_duration_since(now));
+                }
                 if let Some(since) = self.partial_since {
                     consider(ESC_TIMEOUT.saturating_sub(since.elapsed()));
                 }
-                if self.prefetch_enabled
+                if self.view_mode == ViewMode::Single
+                    && self.prefetch_enabled
                     && self.ready_prefetch.is_some()
                     && self.loading.is_none()
                     && self.load_at.is_none()
@@ -731,11 +864,16 @@ impl App {
             }
             Event::Mouse(m) => {
                 self.last_input = Instant::now();
-                self.mouse(m);
+                self.mouse(m)?;
             }
             Event::CellSize { w, h } if w > 0 && h > 0 && !self.ioctl_px => {
                 (self.cw, self.ch) = (w as f64, h as f64);
                 self.view.set_grid(self.image_grid());
+                let new_layout = GridLayout::compute(self.image_grid(), self.items.len());
+                if new_layout != self.grid_layout {
+                    self.grid_layout = new_layout;
+                    self.clear_grid_cache();
+                }
                 self.clear = true;
                 self.dirty = true;
             }
@@ -746,6 +884,24 @@ impl App {
             } => {
                 self.log(format_args!("kitty error for {id}: {message}"));
                 let lost = message.starts_with("ENOENT") || message.starts_with("ENOMEM");
+                // If the terminal dropped a cached grid row strip, clear it so it reloads.
+                if let Some(pos) = self
+                    .grid_rows
+                    .iter()
+                    .position(|r| r.held.kitty_id() == Some(id))
+                {
+                    let row = self.grid_rows.remove(pos);
+                    self.grid_placed.remove(&row.row);
+                    if let Backend::Kitty { stale, .. } = &mut self.backend {
+                        stale.push(id);
+                    }
+                    if lost {
+                        self.budget = (self.budget / 4 * 3).max(MIN_STORAGE);
+                        self.make_room(0);
+                    }
+                    self.dirty = true;
+                    return Ok(());
+                }
                 // If the terminal dropped a cached/prefetched image, evict it quietly.
                 if let Some(pos) = self.cache.iter().position(|e| e.has_kitty_id(id)) {
                     let entry = self.cache.remove(pos);
@@ -802,6 +958,9 @@ impl App {
                 return Ok(());
             }
         }
+        if self.view_mode == ViewMode::Grid {
+            return self.key_grid(k);
+        }
         let ready = matches!(self.picture, Picture::Ready(_));
         let (cx, cy) = self.view.center();
         let step_x = (self.view.grid.width() / 8.0).max(self.cw);
@@ -811,7 +970,15 @@ impl App {
         // only on screen until the selected image arrives.
         let arrows_switch = self.view.fits_width() || self.shown() != Some(self.index);
         match k {
-            Key::Char('q') | Key::Ctrl('c') | Key::Esc => self.quit = true,
+            Key::Char('q') | Key::Ctrl('c') => self.quit = true,
+            Key::Esc => {
+                if self.opened_from_grid {
+                    self.enter_grid()?;
+                } else {
+                    self.quit = true;
+                }
+            }
+            Key::Tab => self.enter_grid()?,
             Key::Char('?') => {
                 self.help = true;
                 self.clear = true;
@@ -821,6 +988,18 @@ impl App {
             Key::Char('0') => self.view.set_mode(Mode::BestFit),
             Key::Char('f') => self.view.set_mode(Mode::Fit),
             Key::Char('1') => self.view.zoom_to(1.0, cx, cy),
+            Key::Char('z') => {
+                self.zoom_locked = !self.zoom_locked;
+                let msg = if self.zoom_locked {
+                    "zoom locked"
+                } else {
+                    "zoom unlocked"
+                };
+                self.set_notice(msg);
+            }
+            Key::Char('r') => self.reload()?,
+            Key::Char('y') => self.copy_path(),
+            Key::Char('s') => self.cycle_sort()?,
             Key::Left if arrows_switch => {
                 self.last_dir = -1;
                 self.go(self.prev_index())?;
@@ -842,7 +1021,7 @@ impl App {
                 self.go(self.prev_index())?;
             }
             Key::Home | Key::Char('g') => self.go(0)?,
-            Key::End | Key::Char('G') => self.go(self.files.len() - 1)?,
+            Key::End | Key::Char('G') => self.go(self.items.len() - 1)?,
             Key::Char('i') => {
                 self.status = !self.status;
                 self.view.set_grid(self.image_grid());
@@ -858,12 +1037,210 @@ impl App {
         Ok(())
     }
 
+    fn key_grid(&mut self, k: Key) -> io::Result<()> {
+        let len = self.items.len();
+        if len == 0 {
+            if matches!(k, Key::Char('q') | Key::Ctrl('c') | Key::Esc) {
+                self.quit = true;
+            }
+            return Ok(());
+        }
+        let cols = self.grid_layout.cols.max(1);
+        let page = (self.grid_layout.visible_rows * cols).max(1);
+        let prev_index = self.index;
+        let prev_scroll = self.grid_scroll;
+        match k {
+            Key::Char('q') | Key::Ctrl('c') | Key::Esc => self.quit = true,
+            Key::Char('?') => {
+                self.help = true;
+                self.clear = true;
+            }
+            Key::Tab => self.exit_grid(false)?,
+            Key::Enter => self.exit_grid(true)?,
+            Key::Left | Key::Char('h') => self.index = self.index.saturating_sub(1),
+            Key::Right | Key::Char('l') => self.index = (self.index + 1).min(len - 1),
+            Key::Up | Key::Char('k') => {
+                if self.index >= cols {
+                    self.index -= cols;
+                }
+            }
+            Key::Down | Key::Char('j') => {
+                if self.index + cols < len {
+                    self.index += cols;
+                } else {
+                    self.index = len - 1;
+                }
+            }
+            Key::Char('n' | ' ') => self.index = self.next_index(),
+            Key::Char('p') | Key::Backspace => self.index = self.prev_index(),
+            Key::PageDown => self.index = (self.index + page).min(len - 1),
+            Key::PageUp => self.index = self.index.saturating_sub(page),
+            Key::Home | Key::Char('g') => self.index = 0,
+            Key::End | Key::Char('G') => self.index = len - 1,
+            Key::Char(c @ '1'..='9') => {
+                let offset = (c as usize) - ('1' as usize);
+                let target = self.grid_scroll * cols + offset;
+                if target < len {
+                    self.index = target;
+                    self.exit_grid(true)?;
+                    return Ok(());
+                }
+            }
+            Key::Char('r') => self.reload()?,
+            Key::Char('y') => self.copy_path(),
+            Key::Char('s') => self.cycle_sort()?,
+            Key::Char('i') => {
+                self.status = !self.status;
+                let new_layout = GridLayout::compute(self.image_grid(), self.items.len());
+                if new_layout != self.grid_layout {
+                    self.grid_layout = new_layout;
+                    self.clear_grid_cache();
+                }
+                self.clear = true;
+            }
+            _ => {}
+        }
+        self.grid_scroll = self
+            .grid_layout
+            .ensure_visible(self.index, self.grid_scroll);
+        if self.grid_scroll != prev_scroll {
+            self.clear = true;
+            self.dirty = true;
+        } else if self.index != prev_index || self.clear {
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn set_notice(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now() + NOTICE_TTL));
+        self.dirty = true;
+    }
+
+    fn enter_grid(&mut self) -> io::Result<()> {
+        if self.view_mode == ViewMode::Grid {
+            return Ok(());
+        }
+        self.cancel_load()?;
+        self.zoom_upgrade_at = None;
+        self.view_mode = ViewMode::Grid;
+        self.grid_layout = GridLayout::compute(self.image_grid(), self.items.len());
+        self.grid_scroll = self
+            .grid_layout
+            .ensure_visible(self.index, self.grid_scroll);
+        self.message = None;
+        self.clear = true;
+        self.dirty = true;
+        self.step_grid_load();
+        Ok(())
+    }
+
+    fn exit_grid(&mut self, from_tile: bool) -> io::Result<()> {
+        if self.view_mode == ViewMode::Single {
+            return Ok(());
+        }
+        self.cancel_grid_load()?;
+        self.hide_grid_rows();
+        self.view_mode = ViewMode::Single;
+        if from_tile {
+            self.opened_from_grid = true;
+        }
+        self.clear = true;
+        self.dirty = true;
+        self.retries = 0;
+        self.select()
+    }
+
+    fn reload(&mut self) -> io::Result<()> {
+        if self.view_mode == ViewMode::Grid {
+            self.cancel_grid_load()?;
+            self.clear_grid_cache();
+            self.clear = true;
+            self.dirty = true;
+            self.step_grid_load();
+            self.set_notice("reloading grid");
+            return Ok(());
+        }
+        self.cancel_load()?;
+        self.prefetch_failed.remove(&self.index);
+        if let Some(pos) = self.cache.iter().position(|e| e.index == self.index) {
+            let entry = self.cache.remove(pos);
+            self.discard(entry);
+        }
+        self.retries = 0;
+        self.start_load();
+        Ok(())
+    }
+
+    /// Copies the selected image's absolute path to the clipboard using OSC 52.
+    fn copy_path(&mut self) {
+        let path = &self.items[self.index].path;
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.clone())
+        });
+        let encoded = STANDARD.encode(abs.as_os_str().as_bytes());
+        let _ = write!(self.out, "\x1b]52;c;{encoded}\x1b\\");
+        self.set_notice("copied path");
+    }
+
+    /// Cycles sort order (name -> newest -> oldest), keeping the current file
+    /// selected and remapping cached image indices cleanly.
+    fn cycle_sort(&mut self) -> io::Result<()> {
+        if self.items.len() <= 1 {
+            return Ok(());
+        }
+        self.sort = self.sort.cycle();
+        let current_path = self.items[self.index].path.clone();
+        let old_paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
+
+        files::sort_items(&mut self.items, self.sort);
+        self.names = files::display_names(&self.items);
+
+        let mut new_index_of: HashMap<&PathBuf, usize> = HashMap::with_capacity(self.items.len());
+        for (i, it) in self.items.iter().enumerate() {
+            new_index_of.insert(&it.path, i);
+        }
+        self.index = new_index_of.get(&current_path).copied().unwrap_or(0);
+
+        // Remap in-memory picture and cache indices to the new ordering.
+        if let Picture::Ready(entry) = &mut self.picture
+            && let Some(old_path) = old_paths.get(entry.index)
+            && let Some(&new_idx) = new_index_of.get(old_path)
+        {
+            entry.index = new_idx;
+        }
+        for entry in &mut self.cache {
+            if let Some(old_path) = old_paths.get(entry.index)
+                && let Some(&new_idx) = new_index_of.get(old_path)
+            {
+                entry.index = new_idx;
+            }
+        }
+        self.loader.abandon_prefetch();
+        self.prefetching = None;
+        self.ready_prefetch = None;
+        self.prefetch_failed.clear();
+        self.clear_grid_cache();
+        self.grid_scroll = self
+            .grid_layout
+            .ensure_visible(self.index, self.grid_scroll);
+        if self.view_mode == ViewMode::Grid {
+            self.cancel_grid_load()?;
+            self.step_grid_load();
+        }
+        self.clear = true;
+        self.set_notice(format!("sorted: {}", self.sort.label()));
+        Ok(())
+    }
+
     fn next_index(&self) -> usize {
-        (self.index + 1) % self.files.len()
+        (self.index + 1) % self.items.len()
     }
 
     fn prev_index(&self) -> usize {
-        (self.index + self.files.len() - 1) % self.files.len()
+        (self.index + self.items.len() - 1) % self.items.len()
     }
 
     fn go(&mut self, index: usize) -> io::Result<()> {
@@ -878,7 +1255,7 @@ impl App {
     /// When an image's file last changed, if the file is still there. An
     /// image in the terminal is only good while this stays the same.
     fn modified(&self, index: usize) -> Option<SystemTime> {
-        std::fs::metadata(&self.files[index])
+        std::fs::metadata(&self.items[index].path)
             .and_then(|m| m.modified())
             .ok()
     }
@@ -1049,7 +1426,7 @@ impl App {
         let id = entry.kitty_id();
         self.log(format_args!(
             "cached {} (id {id:?})",
-            self.files[index].display()
+            self.items[index].path.display()
         ));
         self.show(entry);
         true
@@ -1092,7 +1469,7 @@ impl App {
         self.load_at = None;
         self.zoom_upgrade_at = None;
         let index = self.index;
-        let path = self.files[index].clone();
+        let path = self.items[index].path.clone();
         let modified = self.modified(index);
         // A load that was cut short may have left its preview on screen.
         let previewed = upgrade
@@ -1246,7 +1623,7 @@ impl App {
     /// Drives background prefetching and idle pre-uploads of neighboring images.
     fn step_prefetch(&mut self) {
         if !self.prefetch_enabled
-            || self.files.len() <= 1
+            || self.items.len() <= 1
             || self.loading.is_some()
             || self.load_at.is_some()
             || !self.uploads.is_empty()
@@ -1308,7 +1685,7 @@ impl App {
         self.serial += 1;
         self.loader.prefetch(Request {
             serial: self.serial,
-            path: self.files[target].clone(),
+            path: self.items[target].path.clone(),
             form,
         });
         self.prefetching = Some(Prefetching {
@@ -1319,7 +1696,7 @@ impl App {
     }
 
     fn next_prefetch_candidate(&self, current_bytes: u64) -> Option<usize> {
-        let len = self.files.len();
+        let len = self.items.len();
         if len <= 1 || current_bytes * 2 > self.budget {
             return None;
         }
@@ -1350,6 +1727,114 @@ impl App {
         })
     }
 
+    /// Requests the next uncached visible grid row from the background loader.
+    fn step_grid_load(&mut self) {
+        if self.view_mode != ViewMode::Grid
+            || self.grid_loading.is_some()
+            || !self.uploads.is_empty()
+            || self.items.is_empty()
+        {
+            return;
+        }
+        let start = self.grid_scroll;
+        let end = (start + self.grid_layout.visible_rows).min(self.grid_layout.total_rows);
+        let Some(row) = (start..end).find(|&r| !self.grid_rows.iter().any(|e| e.row == r)) else {
+            return;
+        };
+        let cols = self.grid_layout.cols.max(1);
+        let first = row * cols;
+        let last = (first + cols).min(self.items.len());
+        let paths: Vec<PathBuf> = self.items[first..last]
+            .iter()
+            .map(|it| it.path.clone())
+            .collect();
+        let (transport, blocks) = match self.backend {
+            Backend::Kitty { transport, .. } => (transport, false),
+            Backend::Blocks { .. } => (Transport::Direct, true),
+        };
+        self.serial += 1;
+        self.loader.request_grid_row(GridRowRequest {
+            serial: self.serial,
+            row,
+            paths,
+            spec: self.grid_layout.row_spec(),
+            transport,
+            blocks,
+        });
+        self.grid_loading = Some((self.serial, row));
+    }
+
+    fn cancel_grid_load(&mut self) -> io::Result<()> {
+        if self.grid_loading.take().is_some() {
+            self.loader.abandon();
+        }
+        if self
+            .uploads
+            .front()
+            .is_some_and(|up| matches!(up.target, UploadTarget::GridRow { .. }))
+        {
+            if self.mid_upload() {
+                self.tty.write_all(kitty::ABORT)?;
+            }
+            self.uploads.clear();
+        }
+        Ok(())
+    }
+
+    fn hide_grid_rows(&mut self) {
+        if let Backend::Kitty { hidden, .. } = &mut self.backend {
+            for (_, (id, _)) in self.grid_placed.drain() {
+                hidden.push(id);
+            }
+        } else {
+            self.grid_placed.clear();
+        }
+    }
+
+    fn clear_grid_cache(&mut self) {
+        self.grid_placed.clear();
+        if let Backend::Kitty { stale, .. } = &mut self.backend {
+            for entry in self.grid_rows.drain(..) {
+                if let Some(id) = entry.held.kitty_id() {
+                    stale.push(id);
+                }
+            }
+        } else {
+            self.grid_rows.clear();
+        }
+    }
+
+    fn cache_grid_row(&mut self, row: usize, held: GridRowHeld) {
+        if let Some(pos) = self.grid_rows.iter().position(|e| e.row == row) {
+            let old = self.grid_rows.remove(pos);
+            if let (Backend::Kitty { stale, .. }, Some(id)) =
+                (&mut self.backend, old.held.kitty_id())
+            {
+                stale.push(id);
+            }
+            self.grid_placed.remove(&row);
+        }
+        self.grid_rows.push(GridRowEntry { row, held });
+        while self.grid_rows.len() > MAX_GRID_ROWS {
+            let start = self.grid_scroll;
+            let end = start + self.grid_layout.visible_rows;
+            let evict_pos = self
+                .grid_rows
+                .iter()
+                .position(|e| e.row < start || e.row >= end)
+                .unwrap_or(0);
+            let old = self.grid_rows.remove(evict_pos);
+            self.grid_placed.remove(&old.row);
+            if let (Backend::Kitty { stale, .. }, Some(id)) =
+                (&mut self.backend, old.held.kitty_id())
+            {
+                stale.push(id);
+            }
+        }
+        self.make_room(0);
+        self.dirty = true;
+    }
+
     /// Stops loading: the loader drops its work, and an upload under way ends
     /// where it is.
     fn cancel_load(&mut self) -> io::Result<()> {
@@ -1365,10 +1850,31 @@ impl App {
         Ok(())
     }
 
-    /// Takes what the loader has prepared for the selected image or prefetch.
+    /// Takes what the loader has prepared for the selected image, grid row, or prefetch.
     fn take_replies(&mut self) {
         while let Some(reply) = self.loader.poll() {
             let serial = reply.serial();
+            if self.grid_loading.is_some_and(|(s, _)| s == serial) {
+                self.grid_loading = None;
+                match reply {
+                    Reply::GridRow { row, image, .. } => {
+                        let (w, h) = (image.w, image.h);
+                        self.queue(
+                            w,
+                            h,
+                            (0, 0, w, h),
+                            true,
+                            image,
+                            UploadTarget::GridRow { row },
+                        );
+                    }
+                    Reply::GridRowBlocks { row, pyramid, .. } => {
+                        self.cache_grid_row(row, GridRowHeld::Blocks(pyramid));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if self.loading.as_ref().is_some_and(|l| l.serial == serial) {
                 match reply {
                     Reply::Preview { w, h, image, .. } => {
@@ -1402,6 +1908,7 @@ impl App {
                         self.arrived(w, h, Held::Blocks(pyramid))
                     }
                     Reply::Failed { error, .. } => self.failed(error),
+                    Reply::GridRow { .. } | Reply::GridRowBlocks { .. } => {}
                 }
                 continue;
             }
@@ -1443,7 +1950,8 @@ impl App {
                     Reply::Failed { .. } => {
                         self.prefetch_failed.insert(pf.index);
                     }
-                    Reply::Preview { .. } => {}
+                    Reply::Preview { .. } | Reply::GridRow { .. } | Reply::GridRowBlocks { .. } => {
+                    }
                 }
             }
         }
@@ -1500,8 +2008,7 @@ impl App {
         if up.offset >= total {
             self.sent(up);
         } else {
-            if !up.is_preview()
-                && !up.is_prefetch()
+            if matches!(up.target, UploadTarget::Current { preview: false })
                 && up.offset / PROGRESS_STEP != before / PROGRESS_STEP
             {
                 let percent = up.offset * 100 / total;
@@ -1572,6 +2079,9 @@ impl App {
                 };
                 self.cache_prefetched(entry);
             }
+            UploadTarget::GridRow { row } => {
+                self.cache_grid_row(row, GridRowHeld::Kitty(img));
+            }
             UploadTarget::Current { preview } => {
                 self.arrived(
                     up.w,
@@ -1600,7 +2110,7 @@ impl App {
         }
         self.log(format_args!(
             "prefetched {} (id {:?})",
-            self.files[entry.index].display(),
+            self.items[entry.index].path.display(),
             entry.kitty_id()
         ));
         self.cache.push(entry);
@@ -1630,7 +2140,7 @@ impl App {
             self.message = None;
             self.log(format_args!(
                 "loaded {} in {took:?}",
-                self.files[index].display()
+                self.items[index].path.display()
             ));
         } else {
             loading.previewed = true;
@@ -1647,7 +2157,7 @@ impl App {
         let index = loading.index;
         self.log(format_args!(
             "failed {}: {error}",
-            self.files[index].display()
+            self.items[index].path.display()
         ));
         // A preview may have been on its way when the image itself failed.
         if self.mid_upload() {
@@ -1675,7 +2185,11 @@ impl App {
             Picture::Ready(old) if (old.index, old.w, old.h) == (entry.index, entry.w, entry.h)
         );
         if !same_image {
-            self.view = View::new(entry.w, entry.h, self.image_grid());
+            if self.zoom_locked && matches!(self.picture, Picture::Ready(_)) {
+                self.view = View::preserved(entry.w, entry.h, self.image_grid(), &self.view);
+            } else {
+                self.view = View::new(entry.w, entry.h, self.image_grid());
+            }
         }
         let incoming_is_crop = matches!(
             &entry.held,
@@ -1765,17 +2279,35 @@ impl App {
     }
 
     /// Drops the least recently viewed images until `incoming` more bytes fit.
-    /// If that isn't enough, a picture that is only on screen until the
-    /// selected image arrives goes too.
+    /// Off-screen grid rows go first, then cached images, and finally a picture
+    /// that is only on screen until the selected image arrives.
     fn make_room(&mut self, incoming: u64) {
         loop {
             let (current, passing) = match &self.picture {
                 Picture::Ready(entry) => (entry.bytes(), entry.index != self.index),
                 _ => (0, false),
             };
-            let held: u64 = self.cache.iter().map(Entry::bytes).sum::<u64>() + current + incoming;
+            let grid_bytes: u64 = self.grid_rows.iter().map(|r| r.held.bytes()).sum();
+            let held: u64 =
+                self.cache.iter().map(Entry::bytes).sum::<u64>() + grid_bytes + current + incoming;
             if held <= self.budget && self.cache.len() <= CACHE_IMAGES {
                 break;
+            }
+            if held > self.budget {
+                let vis_start = self.grid_scroll;
+                let vis_end = vis_start + self.grid_layout.visible_rows;
+                if let Some(pos) = self.grid_rows.iter().position(|r| {
+                    self.view_mode != ViewMode::Grid || r.row < vis_start || r.row >= vis_end
+                }) {
+                    let row = self.grid_rows.remove(pos);
+                    self.grid_placed.remove(&row.row);
+                    if let (Backend::Kitty { stale, .. }, Some(id)) =
+                        (&mut self.backend, row.held.kitty_id())
+                    {
+                        stale.push(id);
+                    }
+                    continue;
+                }
             }
             let entry = if !self.cache.is_empty() {
                 self.cache.remove(0)
@@ -1809,19 +2341,61 @@ impl App {
         }
     }
 
-    fn mouse(&mut self, m: Mouse) {
+    fn mouse(&mut self, m: Mouse) -> io::Result<()> {
         if self.help {
             if matches!(m.kind, MouseKind::Press(_)) {
                 self.help = false;
                 self.clear = true;
                 self.dirty = true;
             }
-            return;
-        }
-        if !matches!(self.picture, Picture::Ready(_)) {
-            return;
+            return Ok(());
         }
         let (x, y) = self.mouse_px(m.x, m.y);
+        if self.view_mode == ViewMode::Grid {
+            match m.kind {
+                MouseKind::Press(Button::Left) => {
+                    if let Some(idx) = self.grid_layout.hit_px(self.grid_scroll, x, y) {
+                        self.index = idx;
+                        self.exit_grid(true)?;
+                    }
+                }
+                MouseKind::WheelUp => {
+                    if self.grid_scroll > 0 {
+                        self.grid_scroll -= 1;
+                        let cols = self.grid_layout.cols.max(1);
+                        let last_vis = ((self.grid_scroll + self.grid_layout.visible_rows) * cols
+                            - 1)
+                        .min(self.items.len().saturating_sub(1));
+                        if self.index > last_vis {
+                            self.index = self.index.saturating_sub(cols);
+                        }
+                        self.clear = true;
+                        self.dirty = true;
+                    }
+                }
+                MouseKind::WheelDown => {
+                    let max_scroll = self
+                        .grid_layout
+                        .total_rows
+                        .saturating_sub(self.grid_layout.visible_rows);
+                    if self.grid_scroll < max_scroll {
+                        self.grid_scroll += 1;
+                        let cols = self.grid_layout.cols.max(1);
+                        let first_vis = self.grid_scroll * cols;
+                        if self.index < first_vis {
+                            self.index = (self.index + cols).min(self.items.len() - 1);
+                        }
+                        self.clear = true;
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if !matches!(self.picture, Picture::Ready(_)) {
+            return Ok(());
+        }
         let before = (self.view.zoom, self.view.ox, self.view.oy);
         let wheel_pan = self.view.grid.width() / 16.0;
         match m.kind {
@@ -1865,6 +2439,7 @@ impl App {
             self.dirty = true;
             self.schedule_zoom_upgrade();
         }
+        Ok(())
     }
 
     /// Double-click: actual size at the pointer, or back to fitting the window.
@@ -1918,12 +2493,21 @@ impl App {
                 let _ = write!(out, "\x1b[{row};1H\x1b[0m\x1b[2K");
             }
         }
-        self.draw_image(&mut out, clear);
         if self.help {
+            self.hide_single_image(&mut out);
+            self.hide_grid_rows_now(&mut out);
             self.draw_help(&mut out);
-        } else if let Picture::Failed { index, error } = &self.picture {
-            self.draw_error(&mut out, *index, error);
+        } else if self.view_mode == ViewMode::Grid {
+            self.hide_single_image(&mut out);
+            self.draw_grid(&mut out, clear);
+        } else {
+            self.hide_grid_rows_now(&mut out);
+            self.draw_image(&mut out, clear);
+            if let Picture::Failed { index, error } = &self.picture {
+                self.draw_error(&mut out, *index, error);
+            }
         }
+        self.free_stale(&mut out);
         if self.status {
             self.draw_status(&mut out);
         }
@@ -1933,6 +2517,151 @@ impl App {
         self.out = out;
         self.dirty = false;
         Ok(())
+    }
+
+    fn hide_single_image(&mut self, out: &mut Vec<u8>) {
+        match &mut self.backend {
+            Backend::Kitty {
+                hidden,
+                last,
+                last_shown_id,
+                ..
+            } => {
+                if let Some(id) = last_shown_id.take() {
+                    hidden.push(id);
+                }
+                last.clear();
+                for id in hidden.drain(..) {
+                    kitty::delete_placements(out, id);
+                }
+            }
+            Backend::Blocks { prev, .. } => prev.clear(),
+        }
+    }
+
+    fn hide_grid_rows_now(&mut self, out: &mut Vec<u8>) {
+        if let Backend::Kitty { .. } = &self.backend {
+            for (_, (id, _)) in self.grid_placed.drain() {
+                kitty::delete_placements(out, id);
+            }
+        } else {
+            self.grid_placed.clear();
+        }
+    }
+
+    fn draw_grid(&mut self, out: &mut Vec<u8>, clear: bool) {
+        let layout = self.grid_layout;
+        let vis_start = self.grid_scroll;
+        let vis_end = (vis_start + layout.visible_rows).min(layout.total_rows);
+
+        match &mut self.backend {
+            Backend::Kitty { hidden, .. } => {
+                // Hide any previously placed rows that scrolled off screen.
+                let off: Vec<(usize, u32)> = self
+                    .grid_placed
+                    .iter()
+                    .filter(|&(&row, _)| row < vis_start || row >= vis_end)
+                    .map(|(&row, &(id, _))| (row, id))
+                    .collect();
+                for (row, id) in off {
+                    self.grid_placed.remove(&row);
+                    hidden.push(id);
+                }
+                for vis_row in 0..layout.visible_rows {
+                    let grid_row = vis_start + vis_row;
+                    if grid_row >= layout.total_rows {
+                        break;
+                    }
+                    let Some(entry) = self.grid_rows.iter().find(|r| r.row == grid_row) else {
+                        continue;
+                    };
+                    let GridRowHeld::Kitty(img) = entry.held else {
+                        continue;
+                    };
+                    let already = self.grid_placed.get(&grid_row) == Some(&(img.id, vis_row));
+                    if !clear && already {
+                        continue;
+                    }
+                    let (col, row) = layout.strip_origin(vis_row);
+                    let pl = Placement {
+                        col,
+                        row,
+                        x_off: 0,
+                        y_off: 0,
+                        cols: layout.strip_cols(),
+                        rows: layout.img_rows,
+                        src_x: 0.0,
+                        src_y: 0.0,
+                        src_w: img.w as f64,
+                        src_h: img.h as f64,
+                    };
+                    kitty::place(out, &img, &pl);
+                    self.grid_placed.insert(grid_row, (img.id, vis_row));
+                }
+                let active_ids: HashSet<u32> =
+                    self.grid_placed.values().map(|&(id, _)| id).collect();
+                for id in hidden.drain(..).filter(|id| !active_ids.contains(id)) {
+                    kitty::delete_placements(out, id);
+                }
+            }
+            Backend::Blocks { truecolor, .. } => {
+                for vis_row in 0..layout.visible_rows {
+                    let grid_row = vis_start + vis_row;
+                    if grid_row >= layout.total_rows {
+                        break;
+                    }
+                    let Some(entry) = self.grid_rows.iter().find(|r| r.row == grid_row) else {
+                        continue;
+                    };
+                    let GridRowHeld::Blocks(pyr) = &entry.held else {
+                        continue;
+                    };
+                    let (col_off, row_off) = layout.strip_origin(vis_row);
+                    let spec = layout.row_spec();
+                    let sub_grid = Grid {
+                        cols: layout.strip_cols(),
+                        rows: layout.img_rows,
+                        cw: self.cw,
+                        ch: self.ch,
+                    };
+                    let mut view = View::new(spec.strip_w, spec.strip_h, sub_grid);
+                    view.set_mode(Mode::Fit);
+                    let cells = blocks::render(pyr, &view);
+                    blocks::encode_rect(out, &cells, sub_grid.cols, col_off, row_off, *truecolor);
+                }
+            }
+        }
+
+        // Draw crisp text labels underneath each tile; pure terminal text so
+        // moving selection never needs to re-upload any thumbnail image.
+        for vis_row in 0..layout.visible_rows {
+            let grid_row = vis_start + vis_row;
+            for col in 0..layout.cols {
+                let idx = grid_row * layout.cols + col;
+                let (term_row, term_col, width) = layout.label_cell(vis_row, col);
+                if idx >= self.items.len() {
+                    let _ = write!(
+                        out,
+                        "\x1b[{term_row};{term_col}H\x1b[0m{}",
+                        " ".repeat(width as usize)
+                    );
+                    continue;
+                }
+                let selected = idx == self.index;
+                let label = self.items[idx]
+                    .caption
+                    .as_deref()
+                    .unwrap_or(&self.names[idx]);
+                let prefix = if selected { "▸" } else { " " };
+                let text = format!("{prefix}{} {label}", idx + 1);
+                let fitted = fit_cell(&text, width as usize);
+                if selected {
+                    let _ = write!(out, "\x1b[{term_row};{term_col}H\x1b[0;7m{fitted}\x1b[0m");
+                } else {
+                    let _ = write!(out, "\x1b[{term_row};{term_col}H\x1b[0m{fitted}");
+                }
+            }
+        }
     }
 
     fn draw_image(&mut self, out: &mut Vec<u8>, clear: bool) {
@@ -2001,32 +2730,48 @@ impl App {
                 }
             }
         }
-        self.free_stale(out);
     }
 
-    fn file_name(&self, index: usize) -> String {
-        let path = &self.files[index];
-        path.file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
+    fn file_name(&self, index: usize) -> &str {
+        self.names
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or_default()
     }
 
     /// The status bar, which is about the selected image. Its size and zoom
     /// show once it is the one on screen.
     fn status_line(&self) -> String {
         let mut left = format!(" {}", self.file_name(self.index));
-        match &self.picture {
-            Picture::Ready(e) if e.index == self.index => {
-                left += &format!("   {}×{}   {}", e.w, e.h, zoom_label(self.view.zoom))
+        if let Some(caption) = self
+            .items
+            .get(self.index)
+            .and_then(|it| it.caption.as_deref())
+        {
+            left += "  —  ";
+            left += caption;
+        }
+        if self.view_mode == ViewMode::Grid {
+            left += &format!("   {}/{}   grid", self.index + 1, self.items.len());
+        } else {
+            match &self.picture {
+                Picture::Ready(e) if e.index == self.index => {
+                    left += &format!("   {}×{}   {}", e.w, e.h, zoom_label(self.view.zoom));
+                    if self.zoom_locked {
+                        left += " [lock]";
+                    }
+                }
+                Picture::Failed { index, .. } if *index == self.index => left += "   can't open",
+                _ => {}
             }
-            Picture::Failed { index, .. } if *index == self.index => left += "   can't open",
-            _ => {}
+            if self.items.len() > 1 {
+                left += &format!("   {}/{}", self.index + 1, self.items.len());
+            }
         }
-        if self.files.len() > 1 {
-            left += &format!("   {}/{}", self.index + 1, self.files.len());
-        }
-        if let Some(m) = &self.message {
+        if let Some((n, _)) = &self.notice {
+            left += "   ";
+            left += n;
+        } else if let Some(m) = &self.message {
             left += "   ";
             left += m;
         }
@@ -2095,6 +2840,7 @@ impl App {
         for entry in std::mem::take(&mut self.cache) {
             self.discard(entry);
         }
+        self.clear_grid_cache();
         self.free_stale(&mut out);
         out.extend_from_slice(term::LEAVE.as_bytes());
         let _ = self.tty.write_all(&out);
@@ -2212,6 +2958,22 @@ fn fit_line(left: &str, right: &str, width: usize) -> String {
     }
     let n = s.chars().count();
     s + &" ".repeat(width.saturating_sub(n))
+}
+
+/// Fits a single tile label into `width` columns, padding or truncating with `…`.
+fn fit_cell(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= width {
+        return format!("{text}{}", " ".repeat(width - count));
+    }
+    let mut s: String = text.chars().take(width.saturating_sub(1)).collect();
+    if width > 0 {
+        s.push('…');
+    }
+    s
 }
 
 #[cfg(test)]

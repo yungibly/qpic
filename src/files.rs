@@ -2,11 +2,13 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
@@ -16,6 +18,66 @@ const EXTENSIONS: &[&str] = &[
     "qoi", "tga", "tif", "tiff", "webp",
 ];
 
+/// An image to show, with an optional short caption (for example from a
+/// `path\tcaption` line on standard input or a control command).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub path: PathBuf,
+    pub caption: Option<String>,
+}
+
+impl Item {
+    pub fn new(path: PathBuf) -> Item {
+        Item {
+            path,
+            caption: None,
+        }
+    }
+
+    pub fn with_caption(path: PathBuf, caption: Option<String>) -> Item {
+        let caption = caption
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        Item { path, caption }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    Default,
+    Name,
+    Newest,
+    Oldest,
+}
+
+impl SortOrder {
+    pub fn parse(s: &str) -> Option<SortOrder> {
+        match s {
+            "name" => Some(SortOrder::Name),
+            "newest" | "mtime" => Some(SortOrder::Newest),
+            "oldest" => Some(SortOrder::Oldest),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self) -> SortOrder {
+        match self {
+            SortOrder::Default | SortOrder::Name => SortOrder::Newest,
+            SortOrder::Newest => SortOrder::Oldest,
+            SortOrder::Oldest => SortOrder::Name,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::Default | SortOrder::Name => "name",
+            SortOrder::Newest => "newest",
+            SortOrder::Oldest => "oldest",
+        }
+    }
+}
+
 pub fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -24,42 +86,65 @@ pub fn is_image(path: &Path) -> bool {
 
 /// Splits a list of paths read from a pipe: one per line, or NUL-separated
 /// when it contains a NUL, as `find -print0` and `fd -0` write it.
-pub fn split_list(bytes: &[u8]) -> Vec<PathBuf> {
+/// On newline-delimited input, `path\tcaption` attaches a caption unless the
+/// whole line itself names an existing file.
+pub fn parse_list(bytes: &[u8]) -> Vec<Item> {
     let lines = !bytes.contains(&0);
     bytes
         .split(|&b| b == if lines { b'\n' } else { 0 })
-        .map(|path| match path.strip_suffix(b"\r") {
+        .map(|entry| match entry.strip_suffix(b"\r") {
             Some(rest) if lines => rest,
-            _ => path,
+            _ => entry,
         })
-        .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if lines && let Some(tab) = entry.iter().position(|&b| b == b'\t') {
+                let whole = PathBuf::from(OsStr::from_bytes(entry));
+                if !whole.exists() {
+                    let path = PathBuf::from(OsStr::from_bytes(&entry[..tab]));
+                    let caption = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+                    return Item::with_caption(path, Some(caption));
+                }
+            }
+            Item::new(PathBuf::from(OsStr::from_bytes(entry)))
+        })
         .collect()
 }
 
 /// Builds the list of images to browse and the one to start at. One file
 /// opens with the other images in its folder alongside it, like a GUI viewer,
 /// unless `as_listed` says the paths are a list to show as it stands.
-pub fn collect(args: &[PathBuf], as_listed: bool) -> Result<(Vec<PathBuf>, usize), String> {
+pub fn collect(
+    args: &[Item],
+    as_listed: bool,
+    sort: SortOrder,
+) -> Result<(Vec<Item>, usize), String> {
     let missing = |p: &Path| format!("{}: no such file or directory", p.display());
     if let ([only], false) = (args, as_listed) {
-        if only.is_dir() {
-            let list = list_dir(only).map_err(|e| format!("{}: {e}", only.display()))?;
+        if only.path.is_dir() {
+            let mut list =
+                list_dir(&only.path, sort).map_err(|e| format!("{}: {e}", only.path.display()))?;
             if list.is_empty() {
-                return Err(format!("{}: no images found", only.display()));
+                return Err(format!("{}: no images found", only.path.display()));
+            }
+            if sort != SortOrder::Default {
+                sort_items(&mut list, sort);
             }
             return Ok((list, 0));
         }
-        if !only.exists() {
-            return Err(missing(only));
+        if !only.path.exists() {
+            return Err(missing(&only.path));
         }
-        let dir = match only.parent() {
+        let dir = match only.path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        if let (Ok(list), Some(name)) = (list_dir(dir), only.file_name())
-            && let Some(i) = list.iter().position(|p| p.file_name() == Some(name))
+        if let (Ok(mut list), Some(name)) = (list_dir(dir, sort), only.path.file_name())
+            && let Some(i) = list.iter().position(|it| it.path.file_name() == Some(name))
         {
+            if only.caption.is_some() {
+                list[i].caption = only.caption.clone();
+            }
             return Ok((list, i));
         }
         return Ok((vec![only.clone()], 0));
@@ -67,35 +152,132 @@ pub fn collect(args: &[PathBuf], as_listed: bool) -> Result<(Vec<PathBuf>, usize
 
     let mut list = Vec::new();
     for arg in args {
-        if arg.is_dir() {
-            list.extend(list_dir(arg).map_err(|e| format!("{}: {e}", arg.display()))?);
-        } else if arg.exists() {
+        if arg.path.is_dir() {
+            list.extend(
+                list_dir(&arg.path, sort).map_err(|e| format!("{}: {e}", arg.path.display()))?,
+            );
+        } else if arg.path.exists() {
             list.push(arg.clone());
         } else {
-            return Err(missing(arg));
+            return Err(missing(&arg.path));
         }
     }
     if list.is_empty() {
         return Err("no images found".into());
     }
+    if sort != SortOrder::Default {
+        sort_items(&mut list, sort);
+    }
     Ok((list, 0))
 }
 
-fn list_dir(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut list: Vec<PathBuf> = std::fs::read_dir(dir)?
+pub fn list_dir(dir: &Path, sort: SortOrder) -> io::Result<Vec<Item>> {
+    let mut list: Vec<Item> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
         .filter(|p| is_image(p) && p.is_file())
+        .map(Item::new)
         .collect();
-    list.sort_by(|a, b| {
-        let (a, b) = (
-            a.file_name().unwrap_or_default(),
-            b.file_name().unwrap_or_default(),
-        );
-        natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
-    });
+    sort_items(
+        &mut list,
+        if sort == SortOrder::Default {
+            SortOrder::Name
+        } else {
+            sort
+        },
+    );
     Ok(list)
+}
+
+pub fn sort_items(list: &mut [Item], order: SortOrder) {
+    let cmp_name = |a: &Item, b: &Item| {
+        let (an, bn) = (
+            a.path.file_name().unwrap_or_default(),
+            b.path.file_name().unwrap_or_default(),
+        );
+        natural_cmp(&an.to_string_lossy(), &bn.to_string_lossy()).then_with(|| a.path.cmp(&b.path))
+    };
+    match order {
+        SortOrder::Default => {}
+        SortOrder::Name => list.sort_by(cmp_name),
+        SortOrder::Newest | SortOrder::Oldest => {
+            let mtime = |p: &Path| -> SystemTime {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH)
+            };
+            let newest = order == SortOrder::Newest;
+            let mut keyed: Vec<(SystemTime, Item)> = list
+                .iter()
+                .cloned()
+                .map(|item| (mtime(&item.path), item))
+                .collect();
+            keyed.sort_by(|(ta, a), (tb, b)| {
+                let ord = if newest { tb.cmp(ta) } else { ta.cmp(tb) };
+                ord.then_with(|| cmp_name(a, b))
+            });
+            for (slot, (_, item)) in list.iter_mut().zip(keyed) {
+                *slot = item;
+            }
+        }
+    }
+}
+
+/// Short display names for a list of items, adding just enough parent path
+/// components to tell duplicate basenames apart (e.g. `before/login.png` and
+/// `after/login.png`).
+pub fn display_names(items: &[Item]) -> Vec<String> {
+    let base = |p: &Path| -> String {
+        p.file_name()
+            .unwrap_or(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut names: Vec<String> = items.iter().map(|it| base(&it.path)).collect();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, name) in names.iter().enumerate() {
+        groups.entry(name.clone()).or_default().push(i);
+    }
+    for indices in groups.into_values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let parts: Vec<Vec<String>> = indices
+            .iter()
+            .map(|&i| {
+                items[i]
+                    .path
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let max_depth = parts.iter().map(Vec::len).max().unwrap_or(1);
+        for depth in 2..=max_depth {
+            let candidates: Vec<String> = parts
+                .iter()
+                .map(|c| {
+                    let start = c.len().saturating_sub(depth);
+                    c[start..].join("/")
+                })
+                .collect();
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for s in &candidates {
+                *counts.entry(s.as_str()).or_insert(0) += 1;
+            }
+            for (&idx, cand) in indices.iter().zip(&candidates) {
+                names[idx] = cand.clone();
+            }
+            if counts.values().all(|&n| n == 1) {
+                break;
+            }
+        }
+    }
+    names
 }
 
 /// Compares names the way people count: "img2" before "img10", ignoring case.
@@ -259,19 +441,26 @@ mod tests {
     }
 
     #[test]
-    fn lists_split_on_lines_or_nuls() {
-        let paths = |bytes: &[u8]| -> Vec<String> {
-            split_list(bytes)
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
+    fn lists_split_on_lines_or_nuls_and_parse_captions() {
+        let items = |bytes: &[u8]| -> Vec<(String, Option<String>)> {
+            parse_list(bytes)
+                .into_iter()
+                .map(|it| (it.path.to_string_lossy().into_owned(), it.caption))
                 .collect()
         };
         assert_eq!(
-            paths(b"b.png\n/tmp/a b.png\r\n\nc.png"),
-            ["b.png", "/tmp/a b.png", "c.png"]
+            items(b"b.png\n/tmp/a b.png\tAfter header fix\r\n\nc.png"),
+            [
+                ("b.png".into(), None),
+                ("/tmp/a b.png".into(), Some("After header fix".into())),
+                ("c.png".into(), None),
+            ]
         );
-        assert_eq!(paths(b"one\nname.png\0b.png\0"), ["one\nname.png", "b.png"]);
-        assert!(paths(b"\n").is_empty());
+        assert_eq!(
+            items(b"one\nname.png\0b.png\0"),
+            [("one\nname.png".into(), None), ("b.png".into(), None)]
+        );
+        assert!(items(b"\n").is_empty());
     }
 
     #[test]
@@ -281,31 +470,102 @@ mod tests {
         for name in ["a.png", "b.png", "c.png", "sub/d.png"] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
-        let names = |list: &[PathBuf]| -> Vec<String> {
+        let names = |list: &[Item]| -> Vec<String> {
             list.iter()
-                .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+                .map(|it| {
+                    it.path
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .collect()
         };
 
         // As an argument, one file brings its folder along.
-        let (list, start) = collect(&[dir.join("b.png")], false).unwrap();
+        let (list, start) =
+            collect(&[Item::new(dir.join("b.png"))], false, SortOrder::Default).unwrap();
         assert_eq!(
             (names(&list), start),
             (vec!["a.png".into(), "b.png".into(), "c.png".into()], 1)
         );
 
         // As a list, it is the only image.
-        let (list, start) = collect(&[dir.join("b.png")], true).unwrap();
+        let (list, start) =
+            collect(&[Item::new(dir.join("b.png"))], true, SortOrder::Default).unwrap();
         assert_eq!((names(&list), start), (vec!["b.png".into()], 0));
 
         let (list, _) = collect(
-            &[dir.join("c.png"), dir.join("sub"), dir.join("a.png")],
+            &[
+                Item::new(dir.join("c.png")),
+                Item::new(dir.join("sub")),
+                Item::new(dir.join("a.png")),
+            ],
             true,
+            SortOrder::Default,
         )
         .unwrap();
         assert_eq!(names(&list), ["c.png", "sub/d.png", "a.png"]);
 
-        assert_eq!(collect(&[], true).unwrap_err(), "no images found");
+        assert_eq!(
+            collect(&[], true, SortOrder::Default).unwrap_err(),
+            "no images found"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn display_names_disambiguate_duplicate_basenames() {
+        let items = vec![
+            Item::new(PathBuf::from("before/login.png")),
+            Item::new(PathBuf::from("after/login.png")),
+            Item::new(PathBuf::from("unique.png")),
+        ];
+        assert_eq!(
+            display_names(&items),
+            vec!["before/login.png", "after/login.png", "unique.png"]
+        );
+    }
+
+    #[test]
+    fn sort_by_mtime_orders_newest_and_oldest() {
+        let dir = std::env::temp_dir().join(format!("qpic-sort-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let base = SystemTime::now();
+        File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(10))
+            .unwrap();
+
+        let (newest, _) = collect(&[Item::new(dir.clone())], false, SortOrder::Newest).unwrap();
+        assert_eq!(
+            newest
+                .iter()
+                .map(|i| i.path.file_name().unwrap().to_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["b.png", "a.png"]
+        );
+        let (oldest, _) = collect(&[Item::new(dir.clone())], false, SortOrder::Oldest).unwrap();
+        assert_eq!(
+            oldest
+                .iter()
+                .map(|i| i.path.file_name().unwrap().to_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["a.png", "b.png"]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

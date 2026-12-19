@@ -1,6 +1,7 @@
 mod app;
 mod blocks;
 mod files;
+mod grid;
 mod input;
 mod kitty;
 mod loader;
@@ -11,7 +12,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use app::DrawMode;
+use app::{DrawMode, Options};
+use files::{Item, SortOrder};
 
 const USAGE: &str = "\
 qpic: view images in the terminal, zooming and panning with the mouse
@@ -20,23 +22,31 @@ Usage: qpic [options] <image|folder>...
        <command> | qpic [options] -
 
 Opening one image lets you browse the other images in its folder.
-A - reads paths from standard input, one per line, and shows them in that order.
+A - reads paths from standard input, one per line (or path<TAB>caption),
+and shows them in that order.
 
 Options:
-  -m, --mode <mode>  How to draw: auto, kitty or blocks (default: auto)
-  -h, --help         Show this help
-  -V, --version      Show the version
+  -m, --mode <mode>   How to draw: auto, kitty or blocks (default: auto)
+  -g, --grid          Start in thumbnail contact-sheet view
+      --sort <order>  Sort order: name, newest (mtime), or oldest
+  -h, --help          Show this help
+  -V, --version       Show the version
 
 In the viewer:
-  Scroll wheel       Zoom at the pointer
-  Drag               Pan
-  Double-click       Toggle 100% and fit
-  + - 0 1 f          Zoom in, zoom out, fit, actual size, fill the window
-  Arrows, h j k l    Pan (left and right switch images when the image fits)
-  n p Space          Next and previous image
-  i                  Show or hide the status bar
-  ?                  Help
-  q                  Quit
+  Scroll wheel        Zoom at the pointer (scroll rows in grid view)
+  Drag                Pan
+  Double-click        Toggle 100% and fit
+  + - 0 1 f           Zoom in, zoom out, fit, actual size, fill the window
+  z                   Lock or unlock zoom and pan across images
+  Tab                 Toggle thumbnail grid and single-image view
+  Arrows, h j k l     Pan or move selection in grid view
+  n p Space           Next and previous image
+  r                   Reload current image (or grid thumbnails)
+  y                   Copy current image path to clipboard
+  s                   Cycle sort order (name, newest, oldest)
+  i                   Show or hide the status bar
+  ?                   Help
+  q                   Quit
 ";
 
 fn parse_mode(s: &str) -> Option<DrawMode> {
@@ -50,14 +60,14 @@ fn parse_mode(s: &str) -> Option<DrawMode> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let mut paths = Vec::new();
-    let mut mode = DrawMode::Auto;
+    let mut items = Vec::new();
+    let mut options = Options::default();
     let mut only_paths = false;
     let mut listed = false;
     while let Some(arg) = args.next() {
         let text = arg.to_str().unwrap_or("");
         if only_paths || !text.starts_with('-') {
-            paths.push(PathBuf::from(arg));
+            items.push(Item::new(PathBuf::from(arg)));
             continue;
         }
         if text == "-" {
@@ -69,11 +79,15 @@ fn main() -> ExitCode {
                 eprintln!("qpic: can't read standard input: {e}");
                 return ExitCode::FAILURE;
             }
-            paths.extend(files::split_list(&bytes).into_iter().filter(|p| p.exists()));
+            items.extend(
+                files::parse_list(&bytes)
+                    .into_iter()
+                    .filter(|it| it.path.exists()),
+            );
             listed = true;
             continue;
         }
-        let value = match text {
+        match text {
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -84,35 +98,62 @@ fn main() -> ExitCode {
             }
             "--" => {
                 only_paths = true;
-                continue;
             }
-            "-m" | "--mode" => args.next().and_then(|v| v.into_string().ok()),
-            _ if text.starts_with("--mode=") => Some(text["--mode=".len()..].to_string()),
+            "-g" | "--grid" => {
+                options.grid = true;
+            }
+            "-m" | "--mode" => {
+                let val = args.next().and_then(|v| v.into_string().ok());
+                match val.as_deref().and_then(parse_mode) {
+                    Some(m) => options.mode = m,
+                    None => {
+                        eprintln!("qpic: --mode takes auto, kitty or blocks");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ if text.starts_with("--mode=") => match parse_mode(&text["--mode=".len()..]) {
+                Some(m) => options.mode = m,
+                None => {
+                    eprintln!("qpic: --mode takes auto, kitty or blocks");
+                    return ExitCode::from(2);
+                }
+            },
+            "--sort" => {
+                let val = args.next().and_then(|v| v.into_string().ok());
+                match val.as_deref().and_then(SortOrder::parse) {
+                    Some(s) => options.sort = s,
+                    None => {
+                        eprintln!("qpic: --sort takes name, newest (mtime) or oldest");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ if text.starts_with("--sort=") => match SortOrder::parse(&text["--sort=".len()..]) {
+                Some(s) => options.sort = s,
+                None => {
+                    eprintln!("qpic: --sort takes name, newest (mtime) or oldest");
+                    return ExitCode::from(2);
+                }
+            },
             _ => {
                 eprintln!("qpic: unknown option {text}\nTry 'qpic --help'.");
                 return ExitCode::from(2);
             }
-        };
-        match value.as_deref().and_then(parse_mode) {
-            Some(m) => mode = m,
-            None => {
-                eprintln!("qpic: --mode takes auto, kitty or blocks");
-                return ExitCode::from(2);
-            }
         }
     }
-    if paths.is_empty() && !listed {
+    if items.is_empty() && !listed {
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
-    let (list, start) = match files::collect(&paths, listed) {
+    let (list, start) = match files::collect(&items, listed, options.sort) {
         Ok(found) => found,
         Err(e) => {
             eprintln!("qpic: {e}");
             return ExitCode::FAILURE;
         }
     };
-    match app::run(list, start, mode) {
+    match app::run(list, start, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("qpic: {e}");

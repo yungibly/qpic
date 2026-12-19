@@ -1,0 +1,359 @@
+//! Contact-sheet thumbnail grid: layout math, hit testing, and row compositing.
+//!
+//! Each visible grid row is composited into a single strip image whose height
+//! leaves a dedicated terminal text row underneath for crisp captions and
+//! selection highlighting, so moving the cursor never re-uploads any image.
+
+use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
+
+use image::{Rgb, RgbImage};
+
+use crate::files;
+use crate::view::Grid;
+
+/// Canvas background behind tile cards.
+const BG: Rgb<u8> = Rgb([18, 19, 22]);
+/// Card background behind a fitted thumbnail.
+const CARD: Rgb<u8> = Rgb([30, 32, 38]);
+/// Subtle 1px card border so dark and white screenshots stand out cleanly.
+const BORDER: Rgb<u8> = Rgb([56, 60, 70]);
+/// Placeholder card tint for images that failed to decode.
+const FAILED: Rgb<u8> = Rgb([72, 32, 36]);
+
+/// Maximum pixel dimensions of one composited row strip so uploads stay tiny.
+const MAX_STRIP_W: u32 = 2400;
+const MAX_STRIP_H: u32 = 800;
+
+/// Grid geometry fitted into the image area of the terminal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub area: Grid,
+    pub count: usize,
+    pub cols: usize,
+    pub visible_rows: usize,
+    pub total_rows: usize,
+    pub tile_cols: u32,
+    pub tile_rows: u32,
+    /// Terminal rows occupied by the thumbnail image inside each tile.
+    /// The row immediately below is reserved for the text label.
+    pub img_rows: u32,
+    /// Left and top offsets in cells to center the grid in `area`.
+    pub margin_col: u32,
+    pub margin_row: u32,
+}
+
+/// Everything the background loader needs to composite one grid row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSpec {
+    pub grid_cols: usize,
+    pub strip_w: u32,
+    pub strip_h: u32,
+}
+
+impl Layout {
+    pub fn compute(area: Grid, count: usize) -> Layout {
+        let max_cols = (area.cols / 14).max(1) as usize;
+        let cols = if count <= 1 {
+            1
+        } else if count <= 4 {
+            2.min(max_cols)
+        } else if count <= 9 {
+            3.min(max_cols)
+        } else {
+            ((area.cols / 28).clamp(2, 5) as usize)
+                .min(max_cols)
+                .min(count)
+        };
+        let total_rows = if count == 0 { 0 } else { count.div_ceil(cols) };
+        let tile_cols = (area.cols / cols as u32).max(1);
+
+        // Aim for ~16:10 image area inside each tile, plus 1 row for the label.
+        let ideal_img_rows = ((tile_cols as f64 * area.cw * 0.62) / area.ch.max(1.0))
+            .round()
+            .max(3.0) as u32;
+        let ideal_tile_rows = (ideal_img_rows + 1).clamp(5, area.rows.max(2));
+        let max_vis_rows = (area.rows / 5).max(1) as usize;
+        let fit_rows = (area.rows / ideal_tile_rows).clamp(1, 4) as usize;
+        let visible_rows = fit_rows.min(max_vis_rows).min(total_rows.max(1)).max(1);
+
+        let tile_rows = (area.rows / visible_rows as u32).max(2);
+        let img_rows = tile_rows.saturating_sub(1).max(1);
+        let used_cols = cols as u32 * tile_cols;
+        let used_rows = visible_rows as u32 * tile_rows;
+        let margin_col = area.cols.saturating_sub(used_cols) / 2;
+        let margin_row = area.rows.saturating_sub(used_rows) / 2;
+
+        Layout {
+            area,
+            count,
+            cols,
+            visible_rows,
+            total_rows,
+            tile_cols,
+            tile_rows,
+            img_rows,
+            margin_col,
+            margin_row,
+        }
+    }
+
+    pub fn strip_cols(&self) -> u32 {
+        self.cols as u32 * self.tile_cols
+    }
+
+    pub fn row_spec(&self) -> RowSpec {
+        let scale = if self.area.cw < 14.0 { 2.0 } else { 1.0 };
+        let raw_w = (self.strip_cols() as f64 * self.area.cw * scale).round();
+        let raw_h = (self.img_rows as f64 * self.area.ch * scale).round();
+        let cap = (MAX_STRIP_W as f64 / raw_w.max(1.0))
+            .min(MAX_STRIP_H as f64 / raw_h.max(1.0))
+            .min(1.0);
+        RowSpec {
+            grid_cols: self.cols,
+            strip_w: (raw_w * cap).round().max(1.0) as u32,
+            strip_h: (raw_h * cap).round().max(1.0) as u32,
+        }
+    }
+
+    /// 0-based `(col, row)` cell origin for visible row `vis_row`'s graphic strip.
+    pub fn strip_origin(&self, vis_row: usize) -> (u32, u32) {
+        (
+            self.margin_col,
+            self.margin_row + vis_row as u32 * self.tile_rows,
+        )
+    }
+
+    /// 1-based `(term_row, term_col, width)` for the label underneath tile
+    /// `(vis_row, col)`.
+    pub fn label_cell(&self, vis_row: usize, col: usize) -> (u32, u32, u32) {
+        let term_row = self.margin_row + vis_row as u32 * self.tile_rows + self.img_rows + 1;
+        let term_col = self.margin_col + col as u32 * self.tile_cols + 1;
+        (term_row, term_col, self.tile_cols)
+    }
+
+    /// Adjusts `scroll_row` minimally so `index` is within the visible window.
+    pub fn ensure_visible(&self, index: usize, scroll_row: usize) -> usize {
+        if self.count == 0 || self.cols == 0 {
+            return 0;
+        }
+        let row = index / self.cols;
+        let max_scroll = self.total_rows.saturating_sub(self.visible_rows);
+        let mut s = scroll_row.min(max_scroll);
+        if row < s {
+            s = row;
+        } else if row >= s + self.visible_rows {
+            s = row + 1 - self.visible_rows;
+        }
+        s.min(max_scroll)
+    }
+
+    /// Returns the image index under 0-based terminal pixel `(px, py)` inside
+    /// the image area, if any.
+    pub fn hit_px(&self, scroll_row: usize, px: f64, py: f64) -> Option<usize> {
+        let cell_col = (px / self.area.cw.max(1.0)).floor() as i64;
+        let cell_row = (py / self.area.ch.max(1.0)).floor() as i64;
+        if cell_col < self.margin_col as i64 || cell_row < self.margin_row as i64 {
+            return None;
+        }
+        let rel_col = (cell_col - self.margin_col as i64) as u32;
+        let rel_row = (cell_row - self.margin_row as i64) as u32;
+        let col = (rel_col / self.tile_cols.max(1)) as usize;
+        let vis_row = (rel_row / self.tile_rows.max(1)) as usize;
+        if col >= self.cols || vis_row >= self.visible_rows {
+            return None;
+        }
+        let idx = (scroll_row + vis_row) * self.cols + col;
+        (idx < self.count).then_some(idx)
+    }
+}
+
+/// Decodes and composites up to `spec.grid_cols` images into one row strip.
+/// Returns `None` if `wanted` turned false before completion.
+pub fn compose_row(
+    paths: &[PathBuf],
+    spec: RowSpec,
+    wanted: &(dyn Fn() -> bool + Sync),
+) -> Option<RgbImage> {
+    if !wanted() {
+        return None;
+    }
+    let cols = spec.grid_cols.max(1) as u32;
+    let slot_w = (spec.strip_w / cols).max(1);
+    let slot_h = spec.strip_h.max(1);
+    let pad_x = (slot_w / 24).clamp(2, 10);
+    let pad_y = (slot_h / 20).clamp(2, 8);
+    let card_w = slot_w.saturating_sub(pad_x * 2).max(1);
+    let card_h = slot_h.saturating_sub(pad_y * 2).max(1);
+    let inner_w = card_w.saturating_sub(4).max(1);
+    let inner_h = card_h.saturating_sub(4).max(1);
+
+    // Decode and resize the row's tiles concurrently so multi-image rows fill fast.
+    let thumbs: Vec<Option<RgbImage>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .iter()
+            .take(spec.grid_cols)
+            .map(|path| {
+                let path = path.as_path();
+                std::thread::Builder::new()
+                    .name(crate::loader::THREAD.into())
+                    .spawn_scoped(scope, move || {
+                        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                            let img = files::load(path, wanted).ok()?;
+                            if !wanted() {
+                                return None;
+                            }
+                            let thumb = img.thumbnail(inner_w, inner_h);
+                            Some(composite_over_card(&thumb))
+                        }));
+                        res.ok().flatten()
+                    })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.ok().and_then(|j| j.join().ok()).flatten())
+            .collect()
+    });
+
+    if !wanted() {
+        return None;
+    }
+
+    let mut strip = RgbImage::from_pixel(spec.strip_w, spec.strip_h, BG);
+    for (col, thumb) in thumbs.iter().enumerate() {
+        let x0 = col as u32 * slot_w + pad_x;
+        let y0 = pad_y;
+        let fill = if thumb.is_some() { CARD } else { FAILED };
+        fill_rect(&mut strip, x0, y0, card_w, card_h, fill, BORDER);
+        if let Some(t) = thumb {
+            let ox = x0 + (card_w.saturating_sub(t.width())) / 2;
+            let oy = y0 + (card_h.saturating_sub(t.height())) / 2;
+            blit(&mut strip, t, ox, oy);
+        }
+    }
+    Some(strip)
+}
+
+/// Blends an image (including any transparency) onto the tile card color.
+fn composite_over_card(img: &image::DynamicImage) -> RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let [br, bg, bb] = CARD.0;
+    let mut out = RgbImage::new(w, h);
+    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
+        let a = src.0[3] as u32;
+        if a == 255 {
+            *dst = Rgb([src.0[0], src.0[1], src.0[2]]);
+        } else if a == 0 {
+            *dst = CARD;
+        } else {
+            let inv = 255 - a;
+            let blend = |fg: u8, bg: u8| ((fg as u32 * a + bg as u32 * inv + 127) / 255) as u8;
+            *dst = Rgb([
+                blend(src.0[0], br),
+                blend(src.0[1], bg),
+                blend(src.0[2], bb),
+            ]);
+        }
+    }
+    out
+}
+
+fn fill_rect(dst: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, fill: Rgb<u8>, border: Rgb<u8>) {
+    let (dw, dh) = dst.dimensions();
+    let x1 = (x0 + w).min(dw);
+    let y1 = (y0 + h).min(dh);
+    for y in y0..y1 {
+        let on_y = y == y0 || y + 1 == y1;
+        for x in x0..x1 {
+            let on_x = x == x0 || x + 1 == x1;
+            dst.put_pixel(x, y, if on_x || on_y { border } else { fill });
+        }
+    }
+}
+
+fn blit(dst: &mut RgbImage, src: &RgbImage, ox: u32, oy: u32) {
+    let (dw, dh) = dst.dimensions();
+    let (sw, sh) = src.dimensions();
+    for y in 0..sh {
+        let dy = oy + y;
+        if dy >= dh {
+            break;
+        }
+        for x in 0..sw {
+            let dx = ox + x;
+            if dx >= dw {
+                break;
+            }
+            dst.put_pixel(dx, dy, *src.get_pixel(x, y));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: Grid = Grid {
+        cols: 120,
+        rows: 39,
+        cw: 10.0,
+        ch: 20.0,
+    };
+
+    #[test]
+    fn layout_adapts_columns_and_hit_testing_matches_tiles() {
+        let l = Layout::compute(AREA, 12);
+        assert_eq!(l.cols, 4);
+        assert_eq!(l.total_rows, 3);
+        assert!(l.visible_rows >= 2);
+        assert!(l.margin_col + l.strip_cols() <= AREA.cols);
+        assert!(l.margin_row + l.visible_rows as u32 * l.tile_rows <= AREA.rows);
+
+        // Clicking inside tile (vis_row=0, col=2) hits index 2.
+        let (tr, tc, _) = l.label_cell(0, 2);
+        let px = (tc as f64 - 0.5) * AREA.cw;
+        let py = (tr as f64 - 0.5) * AREA.ch;
+        assert_eq!(l.hit_px(0, px, py), Some(2));
+        // With scroll_row = 1, the same cell hits row 1, col 2 = index 6.
+        assert_eq!(l.hit_px(1, px, py), Some(6));
+    }
+
+    #[test]
+    fn ensure_visible_scrolls_minimally() {
+        let l = Layout::compute(AREA, 30);
+        let vis = l.visible_rows;
+        assert_eq!(l.ensure_visible(0, 0), 0);
+        assert_eq!(l.ensure_visible(vis * l.cols, 0), 1);
+        assert_eq!(l.ensure_visible(0, 3), 0);
+    }
+
+    #[test]
+    fn compose_row_blits_images_and_marks_broken_files() {
+        let dir = std::env::temp_dir().join(format!("qpic-grid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("ok.png");
+        RgbImage::from_pixel(40, 30, Rgb([200, 50, 50]))
+            .save(&good)
+            .unwrap();
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+
+        let l = Layout::compute(AREA, 2);
+        let spec = l.row_spec();
+        let strip = compose_row(&[good, bad], spec, &|| true).unwrap();
+        assert_eq!(strip.dimensions(), (spec.strip_w, spec.strip_h));
+        // Center of slot 0 should be close to red; center of slot 1 is the FAILED tint.
+        let slot_w = spec.strip_w / spec.grid_cols as u32;
+        let p0 = *strip.get_pixel(slot_w / 2, spec.strip_h / 2);
+        let p1 = *strip.get_pixel(slot_w + slot_w / 2, spec.strip_h / 2);
+        assert!(p0.0[0] > 150 && p0.0[1] < 100, "unexpected slot 0: {p0:?}");
+        assert_eq!(p1, FAILED);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
