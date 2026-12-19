@@ -213,6 +213,46 @@ pub fn encode(out: &mut Vec<u8>, cells: &[Cell], prev: &[Cell], cols: u32, truec
     out.extend_from_slice(b"\x1b[0m");
 }
 
+/// Writes a block of cells at 0-based terminal offset `(col_off, row_off)`.
+pub fn encode_rect(
+    out: &mut Vec<u8>,
+    cells: &[Cell],
+    cols: u32,
+    col_off: u32,
+    row_off: u32,
+    truecolor: bool,
+) {
+    let cols = cols.max(1) as usize;
+    let mut fg: Option<Color> = None;
+    let mut bg: Option<Color> = None;
+    out.extend_from_slice(b"\x1b[0m");
+    for (r, row) in cells.chunks(cols).enumerate() {
+        let _ = write!(out, "\x1b[{};{}H", row_off as usize + r + 1, col_off + 1);
+        for cell in row {
+            let (glyph, f, b) = match *cell {
+                [Some(t), Some(b)] if t == b => (" ", None, Some(color(b, truecolor))),
+                [Some(t), Some(b)] => ("▀", Some(color(t, truecolor)), Some(color(b, truecolor))),
+                [Some(t), None] => ("▀", Some(color(t, truecolor)), None),
+                [None, Some(b)] => ("▄", Some(color(b, truecolor)), None),
+                [None, None] => (" ", None, None),
+            };
+            if bg != b {
+                match b {
+                    Some(c) => sgr(out, false, c),
+                    None => out.extend_from_slice(b"\x1b[49m"),
+                }
+                bg = b;
+            }
+            if let Some(f) = f.filter(|&f| fg != Some(f)) {
+                sgr(out, true, f);
+                fg = Some(f);
+            }
+            out.extend_from_slice(glyph.as_bytes());
+        }
+    }
+    out.extend_from_slice(b"\x1b[0m");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

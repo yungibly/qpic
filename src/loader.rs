@@ -17,6 +17,7 @@ use image::imageops::FilterType;
 
 use crate::blocks::Pyramid;
 use crate::files;
+use crate::grid::{self, RowSpec};
 use crate::kitty::{Payload, Transport};
 use crate::term::Waker;
 
@@ -42,6 +43,30 @@ pub struct Request {
     pub serial: u64,
     pub path: PathBuf,
     pub form: Form,
+}
+
+/// Request to composite one row of the contact-sheet grid.
+pub struct GridRowRequest {
+    pub serial: u64,
+    pub row: usize,
+    pub paths: Vec<PathBuf>,
+    pub spec: RowSpec,
+    pub transport: Transport,
+    pub blocks: bool,
+}
+
+enum Job {
+    Single(Request),
+    GridRow(GridRowRequest),
+}
+
+impl Job {
+    fn serial(&self) -> u64 {
+        match self {
+            Job::Single(r) => r.serial,
+            Job::GridRow(r) => r.serial,
+        }
+    }
 }
 
 /// What the drawing backend needs an image turned into.
@@ -97,6 +122,16 @@ pub enum Reply {
         h: u32,
         pyramid: Pyramid,
     },
+    GridRow {
+        serial: u64,
+        row: usize,
+        image: Payload,
+    },
+    GridRowBlocks {
+        serial: u64,
+        row: usize,
+        pyramid: Pyramid,
+    },
     Failed {
         serial: u64,
         error: String,
@@ -109,6 +144,8 @@ impl Reply {
             Reply::Preview { serial, .. }
             | Reply::Image { serial, .. }
             | Reply::Blocks { serial, .. }
+            | Reply::GridRow { serial, .. }
+            | Reply::GridRowBlocks { serial, .. }
             | Reply::Failed { serial, .. } => *serial,
         }
     }
@@ -130,7 +167,7 @@ struct Shared {
 
 #[derive(Default)]
 struct Waiting {
-    foreground: Option<Request>,
+    foreground: Option<Job>,
     prefetch: Option<Request>,
     closed: bool,
 }
@@ -166,7 +203,16 @@ impl Loader {
         self.shared
             .wanted_fg
             .store(request.serial, Ordering::Relaxed);
-        self.shared.waiting().foreground = Some(request);
+        self.shared.waiting().foreground = Some(Job::Single(request));
+        self.shared.changed.notify_one();
+    }
+
+    /// Asks to composite one row of the thumbnail grid at foreground priority.
+    pub fn request_grid_row(&self, request: GridRowRequest) {
+        self.shared
+            .wanted_fg
+            .store(request.serial, Ordering::Relaxed);
+        self.shared.waiting().foreground = Some(Job::GridRow(request));
         self.shared.changed.notify_one();
     }
 
@@ -202,7 +248,7 @@ impl Loader {
         if let Some(req) = waiting.prefetch.take()
             && req.serial == serial
         {
-            waiting.foreground = Some(req);
+            waiting.foreground = Some(Job::Single(req));
             self.shared.changed.notify_one();
         }
         true
@@ -226,17 +272,17 @@ impl Drop for Loader {
 
 fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
     loop {
-        let (request, is_fg) = {
+        let (job, is_fg) = {
             let mut waiting = shared.waiting();
             loop {
                 if waiting.closed {
                     return;
                 }
-                if let Some(request) = waiting.foreground.take() {
-                    break (request, true);
+                if let Some(job) = waiting.foreground.take() {
+                    break (job, true);
                 }
                 if let Some(request) = waiting.prefetch.take() {
-                    break (request, false);
+                    break (Job::Single(request), false);
                 }
                 waiting = shared
                     .changed
@@ -244,7 +290,7 @@ fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
                     .unwrap_or_else(|e| e.into_inner());
             }
         };
-        let serial = request.serial;
+        let serial = job.serial();
         let wanted = || {
             let fg = shared.wanted_fg.load(Ordering::Relaxed);
             if is_fg {
@@ -261,8 +307,10 @@ fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
             waker.wake();
         };
         // A decoder that panics on a strange file costs only that file.
-        let outcome =
-            panic::catch_unwind(AssertUnwindSafe(|| prepare(&request, &wanted, &mut send)));
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| match &job {
+            Job::Single(req) => prepare(req, &wanted, &mut send),
+            Job::GridRow(req) => prepare_grid_row(req, &wanted, &mut send),
+        }));
         let error = match outcome {
             Ok(Ok(())) => {
                 let _ = shared.wanted_fg.compare_exchange(
@@ -305,6 +353,41 @@ fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
             send(Reply::Failed { serial, error });
         }
     }
+}
+
+fn prepare_grid_row(
+    req: &GridRowRequest,
+    wanted: &(dyn Fn() -> bool + Sync),
+    send: &mut dyn FnMut(Reply),
+) -> Result<(), String> {
+    let Some(strip) = grid::compose_row(&req.paths, req.spec, wanted) else {
+        return Ok(());
+    };
+    if !wanted() {
+        return Ok(());
+    }
+    if req.blocks {
+        let img = DynamicImage::ImageRgb8(strip);
+        let pyramid = Pyramid::new(&img);
+        if wanted() {
+            send(Reply::GridRowBlocks {
+                serial: req.serial,
+                row: req.row,
+                pyramid,
+            });
+        }
+    } else {
+        let (w, h) = strip.dimensions();
+        let image = Payload::from_slice(24, w, h, strip.as_raw(), req.transport);
+        if wanted() {
+            send(Reply::GridRow {
+                serial: req.serial,
+                row: req.row,
+                image,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn prepare(
