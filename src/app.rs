@@ -1,6 +1,6 @@
 //! The viewer: probing the terminal, the event loop, and drawing.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use crate::input::{Button, Event, Key, Mouse, MouseKind, Parser};
 use crate::kitty::{self, Payload, Transport};
 use crate::loader::{Form, Loader, Reply, Request};
 use crate::term::{self, Tty};
-use crate::view::{Grid, Mode, View};
+use crate::view::{Grid, Mode, Placement, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawMode {
@@ -29,6 +29,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// for them to stop before it loads anything. Keyboards repeat faster than
 /// this, so holding a key down loads only the image it ends on.
 const SETTLE: Duration = Duration::from_millis(150);
+/// How long input stays quiet before a prefetched image starts uploading in
+/// the background, so pre-uploads never compete with rapid browsing or panning.
+const PREFETCH_IDLE: Duration = Duration::from_millis(250);
+/// How many uncached neighbors ahead to pre-upload into the terminal cache.
+const PREFETCH_AHEAD: usize = 2;
+/// Wait briefly after a zoom or pan stops before requesting a higher-resolution
+/// upgrade or cropped tile.
+const ZOOM_UPGRADE_DELAY: Duration = Duration::from_millis(80);
 /// The largest image sent through a temporary file, and directly: (side, pixels).
 const FILE_LIMIT: (u32, u64) = (8192, 40_000_000);
 const DIRECT_LIMIT: (u32, u64) = (4096, 16_000_000);
@@ -36,8 +44,8 @@ const DIRECT_LIMIT: (u32, u64) = (4096, 16_000_000);
 const PREVIEW_SIDE: f64 = 512.0;
 /// How many bytes of a direct upload go between updates of its progress.
 const PROGRESS_STEP: usize = 256 * 1024;
-/// Images kept after moving on, so going back is instant.
-const CACHE_IMAGES: usize = 8;
+/// Maximum images kept in the cache; the byte budget normally governs first.
+const CACHE_IMAGES: usize = 64;
 /// Terminals limit the memory images take, counting four bytes a pixel.
 /// Ghostty and Kitty allow 320 MB by default; Rex allows 128 MiB.
 const KNOWN_STORAGE: u64 = 300_000_000;
@@ -67,6 +75,8 @@ const HELP: &[(&str, &str)] = &[
 #[derive(Default, Debug)]
 struct Caps {
     kitty: bool,
+    /// Whether the terminal accepts PNG data (`f=100`) directly.
+    kitty_png: bool,
     /// A temporary file directory the terminal reads images from, if any.
     temp_dir: Option<PathBuf>,
     sgr_pixels: bool,
@@ -77,12 +87,17 @@ struct Caps {
 enum Backend {
     Kitty {
         transport: Transport,
+        /// Whether the terminal accepts `f=100` PNG pass-through.
+        png: bool,
         /// Images to hide, keeping their data, once the next frame is drawn.
         hidden: Vec<u32>,
         /// Images to free once the next frame is drawn.
         stale: Vec<u32>,
         /// The placement command last sent, so unchanged frames send nothing.
         last: Vec<u8>,
+        /// The image ID last placed on screen, so switching between a cropped
+        /// tile and its overview hides the previous one cleanly.
+        last_shown_id: Option<u32>,
     },
     Blocks {
         truecolor: bool,
@@ -96,6 +111,10 @@ enum Held {
     Kitty {
         img: kitty::Image,
         complete: bool,
+        /// True when `img` covers the full image at native resolution.
+        full_res: bool,
+        /// Full-image overview kept alongside a cropped hi-res `img`.
+        overview: Option<kitty::Image>,
     },
     Blocks(Pyramid),
 }
@@ -113,7 +132,11 @@ struct Entry {
 impl Entry {
     fn bytes(&self) -> u64 {
         match &self.held {
-            Held::Kitty { img, .. } => img.w as u64 * img.h as u64 * 4,
+            Held::Kitty { img, overview, .. } => {
+                let main = img.w as u64 * img.h as u64 * 4;
+                let ov = overview.map_or(0, |o| o.w as u64 * o.h as u64 * 4);
+                main + ov
+            }
             Held::Blocks(p) => p.bytes(),
         }
     }
@@ -122,6 +145,15 @@ impl Entry {
         match &self.held {
             Held::Kitty { img, .. } => Some(img.id),
             Held::Blocks(_) => None,
+        }
+    }
+
+    fn has_kitty_id(&self, id: u32) -> bool {
+        match &self.held {
+            Held::Kitty { img, overview, .. } => {
+                img.id == id || overview.is_some_and(|o| o.id == id)
+            }
+            Held::Blocks(_) => false,
         }
     }
 
@@ -154,6 +186,37 @@ struct Loading {
     started: Instant,
     /// Whether a preview of it is on screen already.
     previewed: bool,
+    /// Whether this load is upgrading an already-shown image on zoom.
+    upgrade: bool,
+}
+
+/// A neighbor image being prepared in the background.
+struct Prefetching {
+    serial: u64,
+    index: usize,
+    modified: Option<SystemTime>,
+}
+
+/// A prepared neighbor image waiting for idle time before uploading silently.
+struct ReadyPrefetch {
+    index: usize,
+    modified: Option<SystemTime>,
+    w: u32,
+    h: u32,
+    region: (u32, u32, u32, u32),
+    full_res: bool,
+    image: Payload,
+}
+
+#[derive(Clone, Copy)]
+enum UploadTarget {
+    Current {
+        preview: bool,
+    },
+    Prefetch {
+        index: usize,
+        modified: Option<SystemTime>,
+    },
 }
 
 /// A prepared image going to the terminal a piece at a time, so that keys
@@ -163,11 +226,23 @@ struct Upload {
     /// The size of the image as decoded; `image` may hold it at another size.
     w: u32,
     h: u32,
+    region: (u32, u32, u32, u32),
+    full_res: bool,
     image: Payload,
-    preview: bool,
+    target: UploadTarget,
     /// How much of an encoded image has been sent.
     offset: usize,
     started: Option<Instant>,
+}
+
+impl Upload {
+    fn is_prefetch(&self) -> bool {
+        matches!(self.target, UploadTarget::Prefetch { .. })
+    }
+
+    fn is_preview(&self) -> bool {
+        matches!(self.target, UploadTarget::Current { preview: true })
+    }
 }
 
 pub fn run(files: Vec<PathBuf>, start: usize, mode: DrawMode) -> Result<(), String> {
@@ -204,6 +279,20 @@ struct App {
     load_at: Option<Instant>,
     /// When a key last switched images.
     last_move: Option<Instant>,
+    /// Direction the user last moved (+1 forward, -1 backward), for prefetching.
+    last_dir: i8,
+    /// When the user last interacted, so background pre-uploads wait for idle.
+    last_input: Instant,
+    /// Whether idle prefetching is enabled.
+    prefetch_enabled: bool,
+    /// A neighbor currently being prepared on the loader thread.
+    prefetching: Option<Prefetching>,
+    /// A prepared neighbor ready to upload once input goes idle.
+    ready_prefetch: Option<ReadyPrefetch>,
+    /// Indices that failed to prefetch, so we don't spin on a broken neighbor.
+    prefetch_failed: HashSet<usize>,
+    /// When to check whether zooming/panning needs a higher-resolution load.
+    zoom_upgrade_at: Option<Instant>,
     /// Prepared images on their way to the terminal, the first of them in part.
     uploads: VecDeque<Upload>,
     /// The status bar as last drawn, so that it is only redrawn when it changes.
@@ -255,6 +344,7 @@ impl App {
                 .open(p)
                 .ok()
         });
+        let prefetch_enabled = std::env::var("QPIC_PREFETCH").as_deref() != Ok("0");
         App {
             tty,
             parser: Parser::default(),
@@ -273,6 +363,13 @@ impl App {
             loading: None,
             load_at: None,
             last_move: None,
+            last_dir: 1,
+            last_input: Instant::now(),
+            prefetch_enabled,
+            prefetching: None,
+            ready_prefetch: None,
+            prefetch_failed: HashSet::new(),
+            zoom_upgrade_at: None,
             uploads: VecDeque::new(),
             last_status: String::new(),
             cache: Vec::new(),
@@ -335,9 +432,11 @@ impl App {
                 .unwrap_or_else(|| PathBuf::from("/tmp"));
             Backend::Kitty {
                 transport,
+                png: caps.kitty_png,
                 hidden: Vec::new(),
                 stale: Vec::new(),
                 last: Vec::new(),
+                last_shown_id: None,
             }
         } else {
             let truecolor = caps.kitty
@@ -373,8 +472,10 @@ impl App {
     /// attributes query last, so its reply ends the wait.
     fn probe(&mut self) -> io::Result<Caps> {
         let direct_id = self.alloc_id();
+        let png_id = self.alloc_id();
         let mut q = Vec::new();
         kitty::query(&mut q, direct_id, None);
+        kitty::query_png(&mut q, png_id);
         let mut probes = Vec::new();
         for dir in kitty::temp_dirs() {
             let id = self.alloc_id();
@@ -411,6 +512,7 @@ impl App {
             while let Some(event) = self.parser.next(false) {
                 match event {
                     Event::KittyReply { id, ok, .. } if id == direct_id => caps.kitty = ok,
+                    Event::KittyReply { id, ok, .. } if id == png_id => caps.kitty_png = ok,
                     Event::KittyReply { id, ok, .. } if probes.iter().any(|p| p.0 == id) => {
                         if ok && caps.temp_dir.is_none() {
                             caps.temp_dir = probes.iter().find(|p| p.0 == id).map(|p| p.1.clone());
@@ -484,30 +586,54 @@ impl App {
             }
             if self.resized {
                 self.resized = false;
+                self.last_input = Instant::now();
                 self.update_size();
+                self.schedule_zoom_upgrade();
             }
             self.take_replies();
             if self.load_at.is_some_and(|at| at <= Instant::now()) {
                 self.start_load();
             }
+            if self.zoom_upgrade_at.is_some_and(|at| at <= Instant::now()) {
+                self.zoom_upgrade_at = None;
+                self.maybe_upgrade_zoom();
+            }
+            self.step_prefetch();
             // An upload goes a piece per turn of this loop, which looks for
             // input in between without waiting for any.
-            let sending = self.send_some()?;
+            let mut sending = self.send_some()?;
+            if !sending {
+                self.step_prefetch();
+                sending = !self.uploads.is_empty();
+            }
             self.draw()?;
 
             let timeout = if sending {
                 Some(Duration::ZERO)
             } else {
-                let settle = self
-                    .load_at
-                    .map(|at| at.saturating_duration_since(Instant::now()));
-                let escape = self
-                    .partial_since
-                    .map(|since| ESC_TIMEOUT.saturating_sub(since.elapsed()));
-                match (settle, escape) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
+                let now = Instant::now();
+                let mut soonest: Option<Duration> = None;
+                let mut consider = |d: Duration| {
+                    soonest = Some(soonest.map_or(d, |cur| cur.min(d)));
+                };
+                if let Some(at) = self.load_at {
+                    consider(at.saturating_duration_since(now));
                 }
+                if let Some(at) = self.zoom_upgrade_at {
+                    consider(at.saturating_duration_since(now));
+                }
+                if let Some(since) = self.partial_since {
+                    consider(ESC_TIMEOUT.saturating_sub(since.elapsed()));
+                }
+                if self.prefetch_enabled
+                    && self.ready_prefetch.is_some()
+                    && self.loading.is_none()
+                    && self.load_at.is_none()
+                    && self.uploads.is_empty()
+                {
+                    consider(PREFETCH_IDLE.saturating_sub(self.last_input.elapsed()));
+                }
+                soonest
             };
             let ready = self.tty.wait(timeout)?;
             if ready.signal {
@@ -538,9 +664,13 @@ impl App {
     }
 
     /// Draws what changed. In the middle of an upload the terminal takes text
-    /// but no other graphics commands, so the picture waits for the upload
-    /// while the status bar stays current.
+    /// but no other graphics commands, so a foreground upload keeps going while
+    /// the status bar stays current. A background prefetch upload yields at
+    /// once so pan, zoom, and UI updates never wait for it.
     fn draw(&mut self) -> io::Result<()> {
+        if self.dirty && self.mid_prefetch_upload() {
+            self.pause_prefetch_upload()?;
+        }
         if self.dirty && !self.mid_upload() {
             return self.render();
         }
@@ -558,10 +688,51 @@ impl App {
         self.uploads.front().is_some_and(|up| up.offset > 0)
     }
 
+    fn mid_prefetch_upload(&self) -> bool {
+        self.uploads
+            .front()
+            .is_some_and(|up| up.offset > 0 && up.is_prefetch())
+    }
+
+    /// Aborts a background prefetch upload mid-stream and keeps its prepared
+    /// payload so it can resume cleanly once input goes idle again.
+    fn pause_prefetch_upload(&mut self) -> io::Result<()> {
+        let Some(mut up) = self.uploads.pop_front() else {
+            return Ok(());
+        };
+        if !up.is_prefetch() {
+            self.uploads.push_front(up);
+            return Ok(());
+        }
+        if up.offset > 0 {
+            self.tty.write_all(kitty::ABORT)?;
+            self.log(format_args!("paused background prefetch upload"));
+        }
+        if let UploadTarget::Prefetch { index, modified } = up.target {
+            up.offset = 0;
+            self.ready_prefetch = Some(ReadyPrefetch {
+                index,
+                modified,
+                w: up.w,
+                h: up.h,
+                region: up.region,
+                full_res: up.full_res,
+                image: up.image,
+            });
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, event: Event) -> io::Result<()> {
         match event {
-            Event::Key(k) => self.key(k)?,
-            Event::Mouse(m) => self.mouse(m),
+            Event::Key(k) => {
+                self.last_input = Instant::now();
+                self.key(k)?;
+            }
+            Event::Mouse(m) => {
+                self.last_input = Instant::now();
+                self.mouse(m);
+            }
             Event::CellSize { w, h } if w > 0 && h > 0 && !self.ioctl_px => {
                 (self.cw, self.ch) = (w as f64, h as f64);
                 self.view.set_grid(self.image_grid());
@@ -574,13 +745,23 @@ impl App {
                 id,
             } => {
                 self.log(format_args!("kitty error for {id}: {message}"));
+                let lost = message.starts_with("ENOENT") || message.starts_with("ENOMEM");
+                // If the terminal dropped a cached/prefetched image, evict it quietly.
+                if let Some(pos) = self.cache.iter().position(|e| e.has_kitty_id(id)) {
+                    let entry = self.cache.remove(pos);
+                    self.discard(entry);
+                    if lost {
+                        self.budget = (self.budget / 4 * 3).max(MIN_STORAGE);
+                        self.make_room(0);
+                    }
+                    return Ok(());
+                }
                 let shown = match &self.picture {
-                    Picture::Ready(entry) if entry.kitty_id() == Some(id) => entry.index,
+                    Picture::Ready(entry) if entry.has_kitty_id(id) => entry.index,
                     _ => return Ok(()),
                 };
                 // The terminal dropped the image to make room, or refused it as
                 // too big: it allows less than we assumed.
-                let lost = message.starts_with("ENOENT") || message.starts_with("ENOMEM");
                 if lost && (shown != self.index || self.retries < RETRIES) {
                     if let Picture::Ready(entry) =
                         std::mem::replace(&mut self.picture, Picture::Empty)
@@ -640,14 +821,26 @@ impl App {
             Key::Char('0') => self.view.set_mode(Mode::BestFit),
             Key::Char('f') => self.view.set_mode(Mode::Fit),
             Key::Char('1') => self.view.zoom_to(1.0, cx, cy),
-            Key::Left if arrows_switch => self.go(self.prev_index())?,
-            Key::Right if arrows_switch => self.go(self.next_index())?,
+            Key::Left if arrows_switch => {
+                self.last_dir = -1;
+                self.go(self.prev_index())?;
+            }
+            Key::Right if arrows_switch => {
+                self.last_dir = 1;
+                self.go(self.next_index())?;
+            }
             Key::Left | Key::Char('h') => self.view.pan_by(step_x, 0.0),
             Key::Right | Key::Char('l') => self.view.pan_by(-step_x, 0.0),
             Key::Up | Key::Char('k') => self.view.pan_by(0.0, step_y),
             Key::Down | Key::Char('j') => self.view.pan_by(0.0, -step_y),
-            Key::Char('n' | ' ') | Key::PageDown | Key::Enter => self.go(self.next_index())?,
-            Key::Char('p') | Key::Backspace | Key::PageUp => self.go(self.prev_index())?,
+            Key::Char('n' | ' ') | Key::PageDown | Key::Enter => {
+                self.last_dir = 1;
+                self.go(self.next_index())?;
+            }
+            Key::Char('p') | Key::Backspace | Key::PageUp => {
+                self.last_dir = -1;
+                self.go(self.prev_index())?;
+            }
             Key::Home | Key::Char('g') => self.go(0)?,
             Key::End | Key::Char('G') => self.go(self.files.len() - 1)?,
             Key::Char('i') => {
@@ -659,6 +852,7 @@ impl App {
         }
         if ready && before != (self.view.zoom, self.view.ox, self.view.oy) {
             self.dirty = true;
+            self.schedule_zoom_upgrade();
         }
         self.dirty |= self.clear;
         Ok(())
@@ -698,20 +892,71 @@ impl App {
         }
     }
 
+    /// Whether another navigation key is already sitting in the input queue.
+    fn pending_moves(&self) -> bool {
+        self.pending.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key(
+                    Key::Left
+                        | Key::Right
+                        | Key::Char('n' | 'p' | ' ' | 'g' | 'G')
+                        | Key::PageUp
+                        | Key::PageDown
+                        | Key::Home
+                        | Key::End
+                        | Key::Enter
+                        | Key::Backspace
+                )
+            )
+        })
+    }
+
     /// Brings the selected image to the screen. One that is cached shows at
     /// once. Any other has to load, and the status bar names it meanwhile:
     /// straight away after a single key, but only once the keys stop when
     /// they come quickly, so the images passed over cost nothing.
     fn select(&mut self) -> io::Result<()> {
-        self.cancel_load()?;
+        self.zoom_upgrade_at = None;
+        self.take_replies();
         let now = Instant::now();
         let rapid = self
             .last_move
-            .is_some_and(|last| now.duration_since(last) < SETTLE);
+            .is_some_and(|last| now.duration_since(last) < SETTLE)
+            || self.pending_moves();
         self.last_move = Some(now);
+        let modified = self.modified(self.index);
+
+        // If a background prefetch upload for this exact image is already in
+        // flight, promote it instead of aborting and starting over.
+        let promote_upload = self.uploads.front().is_some_and(|up| {
+            matches!(
+                up.target,
+                UploadTarget::Prefetch { index, modified: m }
+                    if index == self.index && modified.is_some() && m == modified
+            )
+        });
+        if promote_upload {
+            if let Some(up) = self.uploads.front_mut() {
+                up.target = UploadTarget::Current { preview: false };
+            }
+            self.load_at = None;
+            self.loading = Some(Loading {
+                serial: 0,
+                index: self.index,
+                modified,
+                started: Instant::now(),
+                previewed: false,
+                upgrade: false,
+            });
+            self.message = Some("loading…".into());
+            self.dirty = true;
+            return Ok(());
+        }
+
+        self.cancel_load()?;
         self.message = None;
         self.dirty = true;
-        let modified = self.modified(self.index);
         match &self.picture {
             // It never left the screen, and its file is as it was.
             Picture::Ready(entry)
@@ -732,10 +977,57 @@ impl App {
         if self.show_cached() {
             return Ok(());
         }
+        // If we already decoded this image in the background, queue it at once.
+        if self
+            .ready_prefetch
+            .as_ref()
+            .is_some_and(|p| p.index == self.index && modified.is_some() && p.modified == modified)
+        {
+            let ready = self.ready_prefetch.take().unwrap();
+            self.loading = Some(Loading {
+                serial: 0,
+                index: ready.index,
+                modified: ready.modified,
+                started: Instant::now(),
+                previewed: false,
+                upgrade: false,
+            });
+            self.queue(
+                ready.w,
+                ready.h,
+                ready.region,
+                ready.full_res,
+                ready.image,
+                UploadTarget::Current { preview: false },
+            );
+            self.message = Some("loading…".into());
+            self.dirty = true;
+            return Ok(());
+        }
         if rapid {
             self.message = Some("loading…".into());
             self.load_at = Some(now + SETTLE);
         } else {
+            // If the loader is already prefetching this exact file, promote it.
+            if let Some(pf) = self.prefetching.as_ref()
+                && pf.index == self.index
+                && modified.is_some()
+                && pf.modified == modified
+                && self.loader.promote_prefetch(pf.serial)
+            {
+                let pf = self.prefetching.take().unwrap();
+                self.loading = Some(Loading {
+                    serial: pf.serial,
+                    index: pf.index,
+                    modified: pf.modified,
+                    started: Instant::now(),
+                    previewed: false,
+                    upgrade: false,
+                });
+                self.message = Some("loading…".into());
+                self.dirty = true;
+                return Ok(());
+            }
             self.start_load();
         }
         Ok(())
@@ -763,34 +1055,72 @@ impl App {
         true
     }
 
+    /// Retina-sharp viewport target for lazy full-res loading over direct
+    /// transport: 2× when the terminal reports logical points (`cw < 14`), 1×
+    /// when it already reports physical pixels.
+    fn screen_fit_target(&self) -> (u32, u32) {
+        let g = self.view.grid;
+        let scale = if self.cw < 14.0 { 2.0 } else { 1.0 };
+        let w = (g.width() * scale).round().max(1.0) as u32;
+        let h = (g.height() * scale).round().max(1.0) as u32;
+        (w, h)
+    }
+
+    fn kitty_limits(&self) -> Option<(Transport, bool, u32, u64)> {
+        let Backend::Kitty { transport, png, .. } = self.backend else {
+            return None;
+        };
+        let (max_side, pixels) = if transport == Transport::Direct {
+            DIRECT_LIMIT
+        } else {
+            FILE_LIMIT
+        };
+        Some((transport, png, max_side, pixels.min(self.budget / 4)))
+    }
+
     /// Asks the loader for the selected image.
     fn start_load(&mut self) {
+        self.start_load_with(false, None, false);
+    }
+
+    fn start_load_with(
+        &mut self,
+        force_full: bool,
+        region: Option<(u32, u32, u32, u32)>,
+        upgrade: bool,
+    ) {
         self.load_at = None;
+        self.zoom_upgrade_at = None;
         let index = self.index;
         let path = self.files[index].clone();
         let modified = self.modified(index);
         // A load that was cut short may have left its preview on screen.
-        let previewed = matches!(
-            &self.picture,
-            Picture::Ready(entry)
-                if !entry.complete() && entry.index == index && entry.modified == modified
-        );
-        let form = match self.backend {
-            Backend::Kitty { transport, .. } => {
+        let previewed = upgrade
+            || matches!(
+                &self.picture,
+                Picture::Ready(entry)
+                    if !entry.complete() && entry.index == index && entry.modified == modified
+            );
+        let form = match self.kitty_limits() {
+            Some((transport, png, max_side, max_pixels)) => {
                 let direct = transport == Transport::Direct;
-                let (max_side, pixels) = if direct { DIRECT_LIMIT } else { FILE_LIMIT };
                 let g = self.view.grid;
                 let bounds = |px: f64| px.clamp(1.0, PREVIEW_SIDE) as u32;
+                let screen_fit =
+                    (direct && !force_full && region.is_none()).then(|| self.screen_fit_target());
                 Form::Kitty {
                     transport,
                     max_side,
-                    max_pixels: pixels.min(self.budget / 4),
+                    max_pixels,
                     // A temporary file arrives whole, with no wait to fill.
-                    preview: (direct && !previewed)
+                    preview: (direct && !previewed && region.is_none())
                         .then(|| (bounds(g.width()), bounds(g.height()))),
+                    png,
+                    screen_fit,
+                    region,
                 }
             }
-            Backend::Blocks { .. } => Form::Blocks,
+            None => Form::Blocks,
         };
         self.serial += 1;
         self.loader.request(Request {
@@ -804,6 +1134,7 @@ impl App {
             modified,
             started: Instant::now(),
             previewed,
+            upgrade,
         });
         let message = if previewed {
             "loading full size…"
@@ -812,6 +1143,211 @@ impl App {
         };
         self.message = Some(message.into());
         self.dirty = true;
+    }
+
+    fn schedule_zoom_upgrade(&mut self) {
+        let needs_check = matches!(
+            &self.picture,
+            Picture::Ready(Entry {
+                index,
+                held: Held::Kitty {
+                    complete: true,
+                    full_res: false,
+                    ..
+                } | Held::Kitty {
+                    complete: true,
+                    overview: Some(_),
+                    ..
+                },
+                ..
+            }) if *index == self.index
+        );
+        if needs_check {
+            self.zoom_upgrade_at = Some(Instant::now() + ZOOM_UPGRADE_DELAY);
+        }
+    }
+
+    /// Checks whether zooming or panning into a lazy screen-fit or oversized
+    /// image warrants loading full resolution or a cropped 1:1 region.
+    fn maybe_upgrade_zoom(&mut self) {
+        if self.loading.is_some() || self.load_at.is_some() || !self.uploads.is_empty() {
+            return;
+        }
+        let Some((_, _, max_side, max_pixels)) = self.kitty_limits() else {
+            return;
+        };
+        let Some(pl) = self.view.placement() else {
+            return;
+        };
+        let (orig_w, orig_h, img, full_res, overview) = match &self.picture {
+            Picture::Ready(entry) if entry.index == self.index => match entry.held {
+                Held::Kitty {
+                    img,
+                    complete: true,
+                    full_res,
+                    overview,
+                } => (entry.w, entry.h, img, full_res, overview),
+                _ => return,
+            },
+            _ => return,
+        };
+
+        // If zoomed back out to where the full overview is already sharp,
+        // drop the cropped region and return to the overview.
+        if let Some(ov) = overview {
+            let ov_scale = ov.w as f64 / ov.region.2.max(1) as f64;
+            if self.view.zoom <= ov_scale * 1.1 {
+                if let Picture::Ready(entry) = &mut self.picture
+                    && let Held::Kitty {
+                        img: cur,
+                        full_res: fr,
+                        overview: ov_slot,
+                        ..
+                    } = &mut entry.held
+                {
+                    let old_id = cur.id;
+                    *cur = ov;
+                    *ov_slot = None;
+                    *fr = false;
+                    if let Backend::Kitty { stale, last, .. } = &mut self.backend {
+                        stale.push(old_id);
+                        last.clear();
+                    }
+                    self.dirty = true;
+                }
+                return;
+            }
+            // Still zoomed in: check if current crop covers the visible area.
+            let img_scale = img.w as f64 / img.region.2.max(1) as f64;
+            if covers_placement(img.region, &pl) && (full_res || self.view.zoom <= img_scale * 1.15)
+            {
+                return;
+            }
+        } else if full_res {
+            return;
+        } else {
+            let img_scale = img.w as f64 / img.region.2.max(1) as f64;
+            if self.view.zoom <= img_scale * 1.15 {
+                return;
+            }
+        }
+
+        let fits_whole = orig_w <= max_side
+            && orig_h <= max_side
+            && (orig_w as u64).saturating_mul(orig_h as u64) <= max_pixels;
+        if fits_whole {
+            self.start_load_with(true, None, true);
+        } else {
+            let region = crop_region(&pl, orig_w, orig_h, max_side, max_pixels);
+            self.start_load_with(true, Some(region), true);
+        }
+    }
+
+    /// Drives background prefetching and idle pre-uploads of neighboring images.
+    fn step_prefetch(&mut self) {
+        if !self.prefetch_enabled
+            || self.files.len() <= 1
+            || self.loading.is_some()
+            || self.load_at.is_some()
+            || !self.uploads.is_empty()
+        {
+            return;
+        }
+        let current_bytes = match &self.picture {
+            Picture::Ready(e) if e.index == self.index && e.complete() => e.bytes(),
+            _ => return,
+        };
+
+        if self.ready_prefetch.is_some() {
+            if self.last_input.elapsed() < PREFETCH_IDLE {
+                return;
+            }
+            let ready = self.ready_prefetch.take().unwrap();
+            let modified = self.modified(ready.index);
+            let still_fresh = modified.is_some() && ready.modified == modified;
+            let already_cached = self.cache.iter().any(|e| e.index == ready.index);
+            let incoming = ready.image.w as u64 * ready.image.h as u64 * 4;
+            if still_fresh && !already_cached && current_bytes + incoming <= self.budget {
+                self.queue(
+                    ready.w,
+                    ready.h,
+                    ready.region,
+                    ready.full_res,
+                    ready.image,
+                    UploadTarget::Prefetch {
+                        index: ready.index,
+                        modified: ready.modified,
+                    },
+                );
+            }
+            return;
+        }
+
+        if self.prefetching.is_some() {
+            return;
+        }
+        let Some(target) = self.next_prefetch_candidate(current_bytes) else {
+            return;
+        };
+        let modified = self.modified(target);
+        let form = match self.kitty_limits() {
+            Some((transport, png, max_side, max_pixels)) => {
+                let direct = transport == Transport::Direct;
+                Form::Kitty {
+                    transport,
+                    max_side,
+                    max_pixels,
+                    preview: None,
+                    png,
+                    screen_fit: direct.then(|| self.screen_fit_target()),
+                    region: None,
+                }
+            }
+            None => Form::Blocks,
+        };
+        self.serial += 1;
+        self.loader.prefetch(Request {
+            serial: self.serial,
+            path: self.files[target].clone(),
+            form,
+        });
+        self.prefetching = Some(Prefetching {
+            serial: self.serial,
+            index: target,
+            modified,
+        });
+    }
+
+    fn next_prefetch_candidate(&self, current_bytes: u64) -> Option<usize> {
+        let len = self.files.len();
+        if len <= 1 || current_bytes * 2 > self.budget {
+            return None;
+        }
+        // Check ahead in the movement direction, then one behind.
+        let mut candidates = Vec::with_capacity(PREFETCH_AHEAD + 1);
+        for step in 1..=PREFETCH_AHEAD.min(len - 1) {
+            let idx = if self.last_dir >= 0 {
+                (self.index + step) % len
+            } else {
+                (self.index + len - step) % len
+            };
+            candidates.push(idx);
+        }
+        let behind = if self.last_dir >= 0 {
+            self.prev_index()
+        } else {
+            self.next_index()
+        };
+        if !candidates.contains(&behind) && behind != self.index {
+            candidates.push(behind);
+        }
+        candidates.into_iter().find(|&idx| {
+            idx != self.index
+                && !self.prefetch_failed.contains(&idx)
+                && !self.cache.iter().any(|e| {
+                    e.index == idx && self.modified(idx).is_some_and(|m| e.modified == Some(m))
+                })
+        })
     }
 
     /// Stops loading: the loader drops its work, and an upload under way ends
@@ -829,36 +1365,108 @@ impl App {
         Ok(())
     }
 
-    /// Takes what the loader has prepared for the selected image.
+    /// Takes what the loader has prepared for the selected image or prefetch.
     fn take_replies(&mut self) {
         while let Some(reply) = self.loader.poll() {
-            let Some(loading) = &self.loading else {
-                continue;
-            };
-            if reply.serial() != loading.serial {
+            let serial = reply.serial();
+            if self.loading.as_ref().is_some_and(|l| l.serial == serial) {
+                match reply {
+                    Reply::Preview { w, h, image, .. } => {
+                        if self.loading.as_ref().is_some_and(|l| !l.previewed) {
+                            self.queue(
+                                w,
+                                h,
+                                (0, 0, w, h),
+                                false,
+                                image,
+                                UploadTarget::Current { preview: true },
+                            );
+                        }
+                    }
+                    Reply::Image {
+                        w,
+                        h,
+                        region,
+                        full_res,
+                        image,
+                        ..
+                    } => self.queue(
+                        w,
+                        h,
+                        region,
+                        full_res,
+                        image,
+                        UploadTarget::Current { preview: false },
+                    ),
+                    Reply::Blocks { w, h, pyramid, .. } => {
+                        self.arrived(w, h, Held::Blocks(pyramid))
+                    }
+                    Reply::Failed { error, .. } => self.failed(error),
+                }
                 continue;
             }
-            match reply {
-                Reply::Preview { w, h, image, .. } => {
-                    if !loading.previewed {
-                        self.queue(w, h, image, true);
+            if self
+                .prefetching
+                .as_ref()
+                .is_some_and(|p| p.serial == serial)
+            {
+                let pf = self.prefetching.take().unwrap();
+                match reply {
+                    Reply::Image {
+                        w,
+                        h,
+                        region,
+                        full_res,
+                        image,
+                        ..
+                    } => {
+                        self.ready_prefetch = Some(ReadyPrefetch {
+                            index: pf.index,
+                            modified: pf.modified,
+                            w,
+                            h,
+                            region,
+                            full_res,
+                            image,
+                        });
                     }
+                    Reply::Blocks { w, h, pyramid, .. } => {
+                        let entry = Entry {
+                            index: pf.index,
+                            modified: pf.modified,
+                            w,
+                            h,
+                            held: Held::Blocks(pyramid),
+                        };
+                        self.cache_prefetched(entry);
+                    }
+                    Reply::Failed { .. } => {
+                        self.prefetch_failed.insert(pf.index);
+                    }
+                    Reply::Preview { .. } => {}
                 }
-                Reply::Image { w, h, image, .. } => self.queue(w, h, image, false),
-                Reply::Blocks { w, h, pyramid, .. } => self.arrived(w, h, Held::Blocks(pyramid)),
-                Reply::Failed { error, .. } => self.failed(error),
             }
         }
     }
 
-    fn queue(&mut self, w: u32, h: u32, image: Payload, preview: bool) {
+    fn queue(
+        &mut self,
+        w: u32,
+        h: u32,
+        region: (u32, u32, u32, u32),
+        full_res: bool,
+        image: Payload,
+        target: UploadTarget,
+    ) {
         let id = self.alloc_id();
         self.uploads.push_back(Upload {
             id,
             w,
             h,
+            region,
+            full_res,
             image,
-            preview,
+            target,
             offset: 0,
             started: None,
         });
@@ -874,7 +1482,7 @@ impl App {
             up.started = Some(Instant::now());
             // The terminal needs the room before the first byte arrives.
             let (w, h) = (up.image.w as u64, up.image.h as u64);
-            self.make_room(if up.preview { 0 } else { w * h * 4 });
+            self.make_room(if up.is_preview() { 0 } else { w * h * 4 });
             self.free_stale_now()?;
             if !up.image.encoded {
                 if self.send_file(&up)? {
@@ -892,7 +1500,10 @@ impl App {
         if up.offset >= total {
             self.sent(up);
         } else {
-            if !up.preview && up.offset / PROGRESS_STEP != before / PROGRESS_STEP {
+            if !up.is_preview()
+                && !up.is_prefetch()
+                && up.offset / PROGRESS_STEP != before / PROGRESS_STEP
+            {
                 let percent = up.offset * 100 / total;
                 self.message = Some(format!("loading full size {percent}%"));
                 self.dirty = true;
@@ -926,9 +1537,9 @@ impl App {
         Ok(true)
     }
 
-    /// An upload has finished: its image can be shown.
+    /// An upload has finished: its image can be shown or cached.
     fn sent(&mut self, up: Upload) {
-        let Payload { w, h, .. } = up.image;
+        let Payload { w, h, format, .. } = up.image;
         let took = up.started.map(|t| t.elapsed()).unwrap_or_default();
         let (id, bytes) = (up.id, up.image.data.len());
         let how = if up.image.encoded {
@@ -937,11 +1548,63 @@ impl App {
             "as file"
         };
         self.log(format_args!(
-            "sent {id} {w}x{h} {how}, {bytes} bytes in {took:?}"
+            "sent {id} {w}x{h} f={format} {how}, {bytes} bytes in {took:?}"
         ));
-        let img = kitty::Image { id, w, h };
-        let complete = !up.preview;
-        self.arrived(up.w, up.h, Held::Kitty { img, complete });
+        let img = kitty::Image {
+            id,
+            w,
+            h,
+            region: up.region,
+        };
+        match up.target {
+            UploadTarget::Prefetch { index, modified } => {
+                let entry = Entry {
+                    index,
+                    modified,
+                    w: up.w,
+                    h: up.h,
+                    held: Held::Kitty {
+                        img,
+                        complete: true,
+                        full_res: up.full_res,
+                        overview: None,
+                    },
+                };
+                self.cache_prefetched(entry);
+            }
+            UploadTarget::Current { preview } => {
+                self.arrived(
+                    up.w,
+                    up.h,
+                    Held::Kitty {
+                        img,
+                        complete: !preview,
+                        full_res: up.full_res,
+                        overview: None,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Stores a silently prefetched image into the cache without disturbing
+    /// what is currently on screen.
+    fn cache_prefetched(&mut self, entry: Entry) {
+        if entry.index == self.index {
+            self.discard(entry);
+            return;
+        }
+        if let Some(pos) = self.cache.iter().position(|e| e.index == entry.index) {
+            let old = self.cache.remove(pos);
+            self.discard(old);
+        }
+        self.log(format_args!(
+            "prefetched {} (id {:?})",
+            self.files[entry.index].display(),
+            entry.kitty_id()
+        ));
+        self.cache.push(entry);
+        self.make_room(0);
     }
 
     /// The selected image, or a preview of it, is ready to show.
@@ -992,6 +1655,11 @@ impl App {
         }
         self.uploads.clear();
         self.message = None;
+        if loading.upgrade {
+            // Keep the already-shown overview on screen if an upgrade fails.
+            self.dirty = true;
+            return;
+        }
         let old = std::mem::replace(&mut self.picture, Picture::Failed { index, error });
         self.retire(old);
         self.view = View::new(1, 1, self.image_grid());
@@ -1001,18 +1669,49 @@ impl App {
 
     /// Puts an image on screen. The picture it replaces stays in the terminal
     /// for later if it is worth keeping.
-    fn show(&mut self, entry: Entry) {
-        // An image that replaces its own preview keeps the zoom and position.
-        let upgrade = matches!(
+    fn show(&mut self, mut entry: Entry) {
+        let same_image = matches!(
             &self.picture,
-            Picture::Ready(old)
-                if !old.complete() && (old.index, old.w, old.h) == (entry.index, entry.w, entry.h)
+            Picture::Ready(old) if (old.index, old.w, old.h) == (entry.index, entry.w, entry.h)
         );
-        if !upgrade {
+        if !same_image {
             self.view = View::new(entry.w, entry.h, self.image_grid());
         }
-        let old = std::mem::replace(&mut self.picture, Picture::Ready(entry));
-        self.retire(old);
+        let incoming_is_crop = matches!(
+            &entry.held,
+            Held::Kitty { img, .. } if img.region != (0, 0, entry.w, entry.h)
+        );
+        let old = std::mem::replace(&mut self.picture, Picture::Empty);
+        if same_image && incoming_is_crop {
+            // Keep the full-image overview alongside the cropped tile so
+            // panning outside the crop falls back without blanking.
+            if let Picture::Ready(prev) = old
+                && let Held::Kitty {
+                    img: prev_img,
+                    overview: prev_ov,
+                    complete: prev_complete,
+                    ..
+                } = prev.held
+            {
+                let kept_ov = prev_ov.or_else(|| {
+                    (prev_complete && prev_img.region == (0, 0, prev.w, prev.h)).then_some(prev_img)
+                });
+                if let Held::Kitty { overview, .. } = &mut entry.held {
+                    *overview = kept_ov;
+                }
+                if let Backend::Kitty { hidden, stale, .. } = &mut self.backend {
+                    if let Some(ov) = kept_ov {
+                        hidden.push(ov.id);
+                    }
+                    if kept_ov.map(|o| o.id) != Some(prev_img.id) {
+                        stale.push(prev_img.id);
+                    }
+                }
+            }
+        } else {
+            self.retire(old);
+        }
+        self.picture = Picture::Ready(entry);
         if let Backend::Kitty { last, .. } = &mut self.backend {
             last.clear();
         }
@@ -1024,11 +1723,28 @@ impl App {
     /// if it was only a preview. Its placement goes with the next frame, so
     /// the screen is never blank in between.
     fn retire(&mut self, old: Picture) {
-        let Picture::Ready(entry) = old else {
+        let Picture::Ready(mut entry) = old else {
             return;
         };
         if !entry.complete() || self.shown() == Some(entry.index) {
             return self.discard(entry);
+        }
+        // When caching an image that had a zoomed crop tile active, keep only
+        // its full-image overview so the cache stays compact.
+        if let Held::Kitty {
+            img,
+            full_res,
+            overview,
+            ..
+        } = &mut entry.held
+            && let Some(ov) = overview.take()
+        {
+            let crop_id = img.id;
+            *img = ov;
+            *full_res = false;
+            if let Backend::Kitty { stale, .. } = &mut self.backend {
+                stale.push(crop_id);
+            }
         }
         if let (Backend::Kitty { hidden, .. }, Some(id)) = (&mut self.backend, entry.kitty_id()) {
             hidden.push(id);
@@ -1038,8 +1754,13 @@ impl App {
     }
 
     fn discard(&mut self, entry: Entry) {
-        if let (Backend::Kitty { stale, .. }, Some(id)) = (&mut self.backend, entry.kitty_id()) {
-            stale.push(id);
+        if let (Backend::Kitty { stale, .. }, Held::Kitty { img, overview, .. }) =
+            (&mut self.backend, entry.held)
+        {
+            stale.push(img.id);
+            if let Some(ov) = overview {
+                stale.push(ov.id);
+            }
         }
     }
 
@@ -1142,6 +1863,7 @@ impl App {
         }
         if before != (self.view.zoom, self.view.ox, self.view.oy) {
             self.dirty = true;
+            self.schedule_zoom_upgrade();
         }
     }
 
@@ -1218,15 +1940,32 @@ impl App {
             Picture::Ready(entry) if !self.help => Some(&entry.held),
             _ => None,
         };
+        let pl = self.view.placement();
         match &mut self.backend {
-            Backend::Kitty { hidden, last, .. } => {
-                let shown = match current {
-                    Some(Held::Kitty { img, .. }) => Some(img),
+            Backend::Kitty {
+                hidden,
+                last,
+                last_shown_id,
+                ..
+            } => {
+                let shown = match (current, pl) {
+                    (Some(Held::Kitty { img, overview, .. }), Some(pl)) => {
+                        if covers_placement(img.region, &pl) {
+                            Some(img)
+                        } else {
+                            overview.as_ref().or(Some(img))
+                        }
+                    }
                     _ => None,
                 };
+                if let Some(prev_id) = *last_shown_id
+                    && Some(prev_id) != shown.map(|i| i.id)
+                {
+                    hidden.push(prev_id);
+                }
                 let mut cmd = Vec::new();
-                if let (Some(img), Some(pl)) = (shown, self.view.placement()) {
-                    kitty::place(&mut cmd, img, &pl, self.view.img_w, self.view.img_h);
+                if let (Some(img), Some(pl)) = (shown, pl) {
+                    kitty::place(&mut cmd, img, &pl);
                 }
                 if cmd.is_empty() {
                     if let (true, Picture::Ready(entry)) =
@@ -1242,6 +1981,7 @@ impl App {
                     }
                 }
                 *last = cmd;
+                *last_shown_id = shown.map(|i| i.id);
                 // Going back and forth quickly can hide and show an image in one frame.
                 for id in hidden
                     .drain(..)
@@ -1344,6 +2084,7 @@ impl App {
     fn shutdown(&mut self) {
         let mut out = Vec::new();
         self.loader.abandon();
+        self.loader.abandon_prefetch();
         if self.mid_upload() {
             out.extend_from_slice(kitty::ABORT);
         }
@@ -1362,6 +2103,64 @@ impl App {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Whether `region` `(x, y, w, h)` covers the entire source rectangle of `pl`.
+fn covers_placement(region: (u32, u32, u32, u32), pl: &Placement) -> bool {
+    let (rx, ry, rw, rh) = (
+        region.0 as f64,
+        region.1 as f64,
+        region.2 as f64,
+        region.3 as f64,
+    );
+    pl.src_x >= rx - 0.5
+        && pl.src_y >= ry - 0.5
+        && pl.src_x + pl.src_w <= rx + rw + 0.5
+        && pl.src_y + pl.src_h <= ry + rh + 0.5
+}
+
+/// Computes a padded `(x, y, w, h)` crop around `pl` so zooming into an
+/// oversized or tall screenshot gets sharp 1:1 pixels while small pans stay
+/// within the uploaded tile.
+fn crop_region(
+    pl: &Placement,
+    orig_w: u32,
+    orig_h: u32,
+    max_side: u32,
+    max_pixels: u64,
+) -> (u32, u32, u32, u32) {
+    let cx = pl.src_x + pl.src_w / 2.0;
+    let cy = pl.src_y + pl.src_h / 2.0;
+    let mut w = (pl.src_w * 2.0).ceil().clamp(1.0, orig_w as f64);
+    let mut h = (pl.src_h * 2.0).ceil().clamp(1.0, orig_h as f64);
+    let limit_side = max_side.max(1) as f64;
+    if w > limit_side {
+        w = limit_side;
+    }
+    if h > limit_side {
+        h = limit_side;
+    }
+    let area = w * h;
+    if area > max_pixels as f64 && max_pixels > 0 {
+        let s = (max_pixels as f64 / area).sqrt();
+        w = (w * s)
+            .floor()
+            .max(pl.src_w.ceil().min(limit_side))
+            .max(1.0);
+        h = (h * s)
+            .floor()
+            .max(pl.src_h.ceil().min(limit_side))
+            .max(1.0);
+    }
+    let rw = (w as u32).clamp(1, orig_w.max(1));
+    let rh = (h as u32).clamp(1, orig_h.max(1));
+    let rx = (cx - rw as f64 / 2.0)
+        .round()
+        .clamp(0.0, orig_w.saturating_sub(rw) as f64) as u32;
+    let ry = (cy - rh as f64 / 2.0)
+        .round()
+        .clamp(0.0, orig_h.saturating_sub(rh) as f64) as u32;
+    (rx, ry, rw, rh)
 }
 
 /// How much image memory to assume the terminal allows. Ghostty and Kitty
@@ -1428,5 +2227,27 @@ mod tests {
         );
         assert_eq!(zoom_label(1.0), "100%");
         assert_eq!(zoom_label(0.05), "5.0%");
+    }
+
+    #[test]
+    fn crop_region_centers_and_covers_placement_within_limits() {
+        let pl = Placement {
+            col: 0,
+            row: 0,
+            x_off: 0,
+            y_off: 0,
+            cols: 120,
+            rows: 39,
+            src_x: 0.0,
+            src_y: 4200.0,
+            src_w: 1200.0,
+            src_h: 780.0,
+        };
+        let r = crop_region(&pl, 1200, 10000, 4096, 16_000_000);
+        assert!(covers_placement(r, &pl));
+        assert_eq!(r.0, 0);
+        assert_eq!(r.2, 1200);
+        assert!(r.3 <= 4096);
+        assert!(r.1 + r.3 <= 10000);
     }
 }

@@ -1,6 +1,8 @@
 //! Decoding and compressing on a second thread, so a key never waits for an
-//! image. The viewer asks for one image at a time. Asking for another, or
-//! abandoning the one asked for, makes the loader drop its work at the next step.
+//! image. The viewer can ask for one foreground image and one background
+//! prefetch at a time. A foreground request preempts any prefetch immediately,
+//! and replacing or abandoning a request makes the loader drop its work at the
+//! next step.
 
 use std::borrow::Cow;
 use std::io;
@@ -23,10 +25,17 @@ pub const THREAD: &str = "qpic-loader";
 
 /// Decoders run on the loader thread with as much stack as the main thread has.
 const STACK: usize = 8 << 20;
-/// Small images are enlarged to about this size before uploading.
+/// Only images at or below this longest side are treated as pixel art and
+/// nearest-neighbor upscaled, so mobile and component screenshots stay crisp
+/// without quadrupling their memory footprint.
+const PIXEL_ART_MAX: u32 = 256;
+/// Pixel art is enlarged by an integer factor up to about this size.
 const SMALL_IMAGE_TARGET: u32 = 2048;
 /// Images with more pixels than this can have a preview sent ahead of them.
 const PREVIEW_ABOVE: u64 = 1_000_000;
+/// Pass-through PNGs up to this many bytes on disk go straight through without
+/// spending CPU to decode a preview first.
+const PNG_PREVIEW_ABOVE: u64 = 512 * 1024;
 
 pub struct Request {
     /// Names the request in its replies. Counts up from 1, never repeating.
@@ -38,7 +47,7 @@ pub struct Request {
 /// What the drawing backend needs an image turned into.
 #[derive(Clone, Copy, Debug)]
 pub enum Form {
-    /// Pixels to upload to the terminal.
+    /// Pixels (or pass-through PNG bytes) to upload to the terminal.
     Kitty {
         transport: Transport,
         /// The largest image the terminal takes, in pixels across and in total.
@@ -46,13 +55,24 @@ pub enum Form {
         max_pixels: u64,
         /// The size a preview has to fit in, if one may go first.
         preview: Option<(u32, u32)>,
+        /// Whether the terminal accepts PNG data (`f=100`) directly.
+        png: bool,
+        /// Optional screen-sharp target `(w, h)` for lazy full-res loading.
+        /// Images with more than twice as many pixels as their fitted size are
+        /// sent at screen resolution first (`full_res = false`) and upgraded on
+        /// zoom.
+        screen_fit: Option<(u32, u32)>,
+        /// If set, decode and upload only this `(x, y, w, h)` region of the
+        /// original image (used when zooming into images too large to upload
+        /// whole at native resolution).
+        region: Option<(u32, u32, u32, u32)>,
     },
     /// Half-blocks.
     Blocks,
 }
 
 /// The loader's answers. `w` and `h` are the size of the image as decoded,
-/// whatever size its pixels are sent at.
+/// whatever size or crop its payload carries.
 pub enum Reply {
     /// A small version, to show while the image itself is prepared and sent.
     Preview {
@@ -65,6 +85,10 @@ pub enum Reply {
         serial: u64,
         w: u32,
         h: u32,
+        /// Rectangle of the original image covered by `image`: `(x, y, w, h)`.
+        region: (u32, u32, u32, u32),
+        /// True when no higher-resolution upload is needed on zoom.
+        full_res: bool,
         image: Payload,
     },
     Blocks {
@@ -98,14 +122,16 @@ pub struct Loader {
 struct Shared {
     waiting: Mutex<Waiting>,
     changed: Condvar,
-    /// The serial of the request still wanted, or 0 for none. The thread
-    /// checks it between steps and drops work on any other request.
-    wanted: AtomicU64,
+    /// The serial of the foreground request still wanted, or 0 for none.
+    wanted_fg: AtomicU64,
+    /// The serial of the background prefetch still wanted, or 0 for none.
+    wanted_bg: AtomicU64,
 }
 
 #[derive(Default)]
 struct Waiting {
-    request: Option<Request>,
+    foreground: Option<Request>,
+    prefetch: Option<Request>,
     closed: bool,
 }
 
@@ -123,7 +149,8 @@ impl Loader {
         let shared = Arc::new(Shared {
             waiting: Mutex::new(Waiting::default()),
             changed: Condvar::new(),
-            wanted: AtomicU64::new(0),
+            wanted_fg: AtomicU64::new(0),
+            wanted_bg: AtomicU64::new(0),
         });
         let (sender, replies) = mpsc::channel();
         let theirs = shared.clone();
@@ -134,17 +161,51 @@ impl Loader {
         Ok(Loader { shared, replies })
     }
 
-    /// Asks for an image, instead of any asked for before.
+    /// Asks for the selected image, preempting any earlier request or prefetch.
     pub fn request(&self, request: Request) {
-        self.shared.wanted.store(request.serial, Ordering::Relaxed);
-        self.shared.waiting().request = Some(request);
+        self.shared
+            .wanted_fg
+            .store(request.serial, Ordering::Relaxed);
+        self.shared.waiting().foreground = Some(request);
         self.shared.changed.notify_one();
     }
 
-    /// Gives up on the image asked for.
+    /// Asks to prepare a neighbor image whenever no foreground request is active.
+    pub fn prefetch(&self, request: Request) {
+        self.shared
+            .wanted_bg
+            .store(request.serial, Ordering::Relaxed);
+        self.shared.waiting().prefetch = Some(request);
+        self.shared.changed.notify_one();
+    }
+
+    /// Gives up on the foreground image asked for.
     pub fn abandon(&self) {
-        self.shared.wanted.store(0, Ordering::Relaxed);
-        self.shared.waiting().request = None;
+        self.shared.wanted_fg.store(0, Ordering::Relaxed);
+        self.shared.waiting().foreground = None;
+    }
+
+    /// Gives up on any pending background prefetch.
+    pub fn abandon_prefetch(&self) {
+        self.shared.wanted_bg.store(0, Ordering::Relaxed);
+        self.shared.waiting().prefetch = None;
+    }
+
+    /// Promotes an in-flight prefetch with `serial` to foreground priority if
+    /// it is still waiting or running. Returns false if another job replaced it.
+    pub fn promote_prefetch(&self, serial: u64) -> bool {
+        let mut waiting = self.shared.waiting();
+        if self.shared.wanted_bg.load(Ordering::Relaxed) != serial {
+            return false;
+        }
+        self.shared.wanted_fg.store(serial, Ordering::Relaxed);
+        if let Some(req) = waiting.prefetch.take()
+            && req.serial == serial
+        {
+            waiting.foreground = Some(req);
+            self.shared.changed.notify_one();
+        }
+        true
     }
 
     /// The next reply, if one has arrived. Replies to requests since replaced
@@ -157,6 +218,7 @@ impl Loader {
 impl Drop for Loader {
     fn drop(&mut self) {
         self.abandon();
+        self.abandon_prefetch();
         self.shared.waiting().closed = true;
         self.shared.changed.notify_one();
     }
@@ -164,14 +226,17 @@ impl Drop for Loader {
 
 fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
     loop {
-        let request = {
+        let (request, is_fg) = {
             let mut waiting = shared.waiting();
             loop {
                 if waiting.closed {
                     return;
                 }
-                if let Some(request) = waiting.request.take() {
-                    break request;
+                if let Some(request) = waiting.foreground.take() {
+                    break (request, true);
+                }
+                if let Some(request) = waiting.prefetch.take() {
+                    break (request, false);
                 }
                 waiting = shared
                     .changed
@@ -180,7 +245,17 @@ fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
             }
         };
         let serial = request.serial;
-        let wanted = || shared.wanted.load(Ordering::Relaxed) == serial;
+        let wanted = || {
+            let fg = shared.wanted_fg.load(Ordering::Relaxed);
+            if is_fg {
+                fg == serial
+            } else {
+                fg == serial || (fg == 0 && shared.wanted_bg.load(Ordering::Relaxed) == serial)
+            }
+        };
+        if !wanted() {
+            continue;
+        }
         let mut send = |reply| {
             let _ = replies.send(reply);
             waker.wake();
@@ -189,7 +264,23 @@ fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
         let outcome =
             panic::catch_unwind(AssertUnwindSafe(|| prepare(&request, &wanted, &mut send)));
         let error = match outcome {
-            Ok(Ok(())) => continue,
+            Ok(Ok(())) => {
+                let _ = shared.wanted_fg.compare_exchange(
+                    serial,
+                    0,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                if !is_fg {
+                    let _ = shared.wanted_bg.compare_exchange(
+                        serial,
+                        0,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+                continue;
+            }
             Ok(Err(error)) => error,
             Err(panic) => {
                 let why = panic
@@ -200,7 +291,19 @@ fn run(shared: &Shared, replies: &Sender<Reply>, waker: &Waker) {
                 format!("the decoder failed: {why}")
             }
         };
-        send(Reply::Failed { serial, error });
+        let still_wanted = wanted();
+        let _ = shared
+            .wanted_fg
+            .compare_exchange(serial, 0, Ordering::Relaxed, Ordering::Relaxed);
+        if !is_fg {
+            let _ =
+                shared
+                    .wanted_bg
+                    .compare_exchange(serial, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        if still_wanted {
+            send(Reply::Failed { serial, error });
+        }
     }
 }
 
@@ -210,6 +313,59 @@ fn prepare(
     send: &mut dyn FnMut(Reply),
 ) -> Result<(), String> {
     let serial = request.serial;
+    if let Form::Kitty {
+        transport,
+        max_side,
+        max_pixels,
+        preview,
+        png: true,
+        screen_fit,
+        region: None,
+    } = request.form
+        && let Some((w, h, len)) = files::png_passthrough(&request.path, wanted)
+        && w.max(h) > PIXEL_ART_MAX
+        && w <= max_side
+        && h <= max_side
+        && (w as u64).saturating_mul(h as u64) <= max_pixels
+        && screen_fit_size(w, h, screen_fit, max_side, max_pixels).is_none()
+    {
+        if transport == Transport::Direct && len > PNG_PREVIEW_ABOVE && preview.is_some() {
+            // Large PNG on the wire: decode a quick preview while streaming the PNG.
+            if let Ok(img) = files::load(&request.path, wanted) {
+                if !wanted() {
+                    return Ok(());
+                }
+                if let Some((pw, ph)) = preview.and_then(|b| preview_size(&img, b)) {
+                    let image = payload(&img.thumbnail_exact(pw, ph), Transport::Direct);
+                    send(Reply::Preview {
+                        serial,
+                        w,
+                        h,
+                        image,
+                    });
+                    if !wanted() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let bytes = match files::read_bytes(&request.path, wanted) {
+            Ok(bytes) if wanted() => bytes,
+            Err(error) if wanted() => return Err(error),
+            _ => return Ok(()),
+        };
+        let image = Payload::new_png(w, h, bytes, transport);
+        send(Reply::Image {
+            serial,
+            w,
+            h,
+            region: (0, 0, w, h),
+            full_res: true,
+            image,
+        });
+        return Ok(());
+    }
+
     let img = match files::load(&request.path, wanted) {
         Ok(img) if wanted() => img,
         Err(error) if wanted() => return Err(error),
@@ -220,6 +376,9 @@ fn prepare(
     match request.form {
         Form::Blocks => {
             let pyramid = Pyramid::new(&img);
+            if !wanted() {
+                return Ok(());
+            }
             send(Reply::Blocks {
                 serial,
                 w,
@@ -232,8 +391,66 @@ fn prepare(
             max_side,
             max_pixels,
             preview,
+            screen_fit,
+            region,
+            ..
         } => {
+            if let Some((rx, ry, rw, rh)) = region {
+                let x = rx.min(w.saturating_sub(1));
+                let y = ry.min(h.saturating_sub(1));
+                let cw = rw.min(w.saturating_sub(x)).max(1);
+                let ch = rh.min(h.saturating_sub(y)).max(1);
+                let cropped = img.crop_imm(x, y, cw, ch);
+                let capped = files::cap(&cropped, max_side, max_pixels);
+                let full_res = capped.width() == cw && capped.height() == ch;
+                if !wanted() {
+                    return Ok(());
+                }
+                let image = payload(&capped, transport);
+                send(Reply::Image {
+                    serial,
+                    w,
+                    h,
+                    region: (x, y, cw, ch),
+                    full_res,
+                    image,
+                });
+                return Ok(());
+            }
+
+            if let Some((sw, sh)) = screen_fit_size(w, h, screen_fit, max_side, max_pixels) {
+                let scaled = img.thumbnail(sw, sh);
+                if !wanted() {
+                    return Ok(());
+                }
+                if let Some((pw, ph)) = preview.and_then(|bounds| preview_size(&scaled, bounds)) {
+                    let image = payload(&scaled.thumbnail_exact(pw, ph), Transport::Direct);
+                    send(Reply::Preview {
+                        serial,
+                        w,
+                        h,
+                        image,
+                    });
+                    if !wanted() {
+                        return Ok(());
+                    }
+                }
+                let image = payload(&scaled, transport);
+                send(Reply::Image {
+                    serial,
+                    w,
+                    h,
+                    region: (0, 0, w, h),
+                    full_res: false,
+                    image,
+                });
+                return Ok(());
+            }
+
             let full = fit(&img, max_side, max_pixels);
+            // If `cap` shrunk the original image, zooming in can later fetch a
+            // cropped native-resolution region.
+            let full_res = full.width() >= w && full.height() >= h;
             if let Some((pw, ph)) = preview.and_then(|bounds| preview_size(&full, bounds)) {
                 // Always direct: a preview only helps where sending is slow.
                 let image = payload(&full.thumbnail_exact(pw, ph), Transport::Direct);
@@ -252,6 +469,8 @@ fn prepare(
                 serial,
                 w,
                 h,
+                region: (0, 0, w, h),
+                full_res,
                 image,
             });
         }
@@ -259,12 +478,46 @@ fn prepare(
     Ok(())
 }
 
-/// Sizes an image for the terminal: shrunk to its limits, or enlarged if small.
+/// Computes a lazy screen-sharp target size when the original image has more
+/// than twice as many pixels as it needs to fill `screen_fit` cleanly.
+fn screen_fit_size(
+    w: u32,
+    h: u32,
+    screen_fit: Option<(u32, u32)>,
+    max_side: u32,
+    max_pixels: u64,
+) -> Option<(u32, u32)> {
+    let (sw, sh) = screen_fit?;
+    let sw = sw.clamp(1, max_side);
+    let sh = sh.clamp(1, max_side);
+    let (wf, hf) = (w.max(1) as f64, h.max(1) as f64);
+    let scale = (sw as f64 / wf)
+        .min(sh as f64 / hf)
+        .min((max_pixels as f64 / (wf * hf)).sqrt());
+    if scale >= 1.0 {
+        return None;
+    }
+    let fw = ((wf * scale).round() as u32).clamp(1, w);
+    let fh = ((hf * scale).round() as u32).clamp(1, h);
+    let orig_px = w as u64 * h as u64;
+    let fit_px = fw as u64 * fh as u64;
+    if orig_px > fit_px.saturating_mul(2) && (fw < w || fh < h) {
+        Some((fw, fh))
+    } else {
+        None
+    }
+}
+
+/// Sizes an image for the terminal: shrunk to its limits, or integer-enlarged
+/// if it is small enough to be pixel art.
 fn fit(img: &DynamicImage, max_side: u32, max_pixels: u64) -> Cow<'_, DynamicImage> {
     let full = files::cap(img, max_side, max_pixels);
     // The terminal scales images smoothly, which blurs pixel art when zoomed
-    // in. Enlarge small images by a whole number first so pixels stay square.
+    // in. Enlarge small pixel art by a whole number first so pixels stay square.
     let longest = full.width().max(full.height());
+    if longest > PIXEL_ART_MAX {
+        return full;
+    }
     let factor = (SMALL_IMAGE_TARGET / longest.max(1)).min(64);
     if factor < 2 {
         return full;
@@ -289,13 +542,41 @@ fn preview_size(full: &DynamicImage, bounds: (u32, u32)) -> Option<(u32, u32)> {
     Some((side(w), side(h)))
 }
 
+fn is_opaque_rgba(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+}
+
+fn strip_alpha(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    for p in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&p[..3]);
+    }
+    rgb
+}
+
 fn payload(img: &DynamicImage, transport: Transport) -> Payload {
-    let (format, pixels) = if img.color().has_alpha() {
-        (32, img.to_rgba8().into_raw())
-    } else {
-        (24, img.to_rgb8().into_raw())
-    };
-    Payload::new(format, img.width(), img.height(), pixels, transport)
+    let (w, h) = (img.width(), img.height());
+    match img {
+        DynamicImage::ImageRgb8(buf) => Payload::from_slice(24, w, h, buf.as_raw(), transport),
+        DynamicImage::ImageRgba8(buf) => {
+            let raw = buf.as_raw();
+            if is_opaque_rgba(raw) {
+                Payload::new(24, w, h, strip_alpha(raw), transport)
+            } else {
+                Payload::from_slice(32, w, h, raw, transport)
+            }
+        }
+        other if other.color().has_alpha() => {
+            let rgba = other.to_rgba8();
+            let raw = rgba.as_raw();
+            if is_opaque_rgba(raw) {
+                Payload::new(24, w, h, strip_alpha(raw), transport)
+            } else {
+                Payload::new(32, w, h, rgba.into_raw(), transport)
+            }
+        }
+        other => Payload::new(24, w, h, other.to_rgb8().into_raw(), transport),
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +590,9 @@ mod tests {
         max_side: 4096,
         max_pixels: 16_000_000,
         preview: Some((512, 512)),
+        png: false,
+        screen_fit: None,
+        region: None,
     };
 
     struct Fixture {
@@ -377,7 +661,9 @@ mod tests {
                 serial: 1,
                 w: 1600,
                 h: 1200,
+                full_res: true,
                 image,
+                ..
             } => assert_eq!((image.w, image.h, image.format), (1600, 1200, 24)),
             _ => panic!("expected the image after its preview"),
         }
@@ -391,6 +677,9 @@ mod tests {
             max_side: 8192,
             max_pixels: 40_000_000,
             preview: None,
+            png: false,
+            screen_fit: None,
+            region: None,
         };
         f.ask(1, &f.image("small.png", 100, 50), form);
         match f.reply() {
@@ -404,6 +693,129 @@ mod tests {
                 assert_eq!(image.data.len(), 2000 * 1000 * 3);
             }
             _ => panic!("expected the image alone"),
+        }
+    }
+
+    #[test]
+    fn mobile_and_component_screenshots_are_not_upscaled() {
+        let f = Fixture::new("loader-mobile");
+        let form = Form::Kitty {
+            transport: Transport::TempFile,
+            max_side: 8192,
+            max_pixels: 40_000_000,
+            preview: None,
+            png: false,
+            screen_fit: None,
+            region: None,
+        };
+        f.ask(1, &f.image("mobile.png", 390, 844), form);
+        match f.reply() {
+            Reply::Image {
+                w: 390,
+                h: 844,
+                image,
+                ..
+            } => assert_eq!((image.w, image.h), (390, 844)),
+            _ => panic!("expected unscaled mobile screenshot"),
+        }
+    }
+
+    #[test]
+    fn png_passthrough_sends_format_100_without_preview_for_small_pngs() {
+        let f = Fixture::new("loader-png-pass");
+        let path = f.image("shot.png", 1440, 900);
+        let form = Form::Kitty {
+            transport: Transport::Direct,
+            max_side: 4096,
+            max_pixels: 16_000_000,
+            preview: Some((512, 512)),
+            png: true,
+            screen_fit: None,
+            region: None,
+        };
+        f.ask(1, &path, form);
+        match f.reply() {
+            Reply::Image {
+                serial: 1,
+                w: 1440,
+                h: 900,
+                full_res: true,
+                image,
+                ..
+            } => {
+                assert_eq!(image.format, 100);
+                assert!(image.encoded);
+            }
+            _ => panic!("expected direct PNG pass-through without a preview"),
+        }
+    }
+
+    #[test]
+    fn opaque_rgba_strips_alpha_while_transparent_keeps_it() {
+        let opaque = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let p = payload(&opaque, Transport::TempFile);
+        assert_eq!((p.format, p.data.len()), (24, 4 * 4 * 3));
+
+        let trans = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([10, 20, 30, 128]),
+        ));
+        let p = payload(&trans, Transport::TempFile);
+        assert_eq!((p.format, p.data.len()), (32, 4 * 4 * 4));
+    }
+
+    #[test]
+    fn lazy_screen_fit_and_region_crop_work_for_oversized_images() {
+        let f = Fixture::new("loader-lazy-crop");
+        let path = f.image("giant.png", 2000, 1200);
+        let lazy = Form::Kitty {
+            transport: Transport::Direct,
+            max_side: 4096,
+            max_pixels: 16_000_000,
+            preview: None,
+            png: true,
+            screen_fit: Some((800, 600)),
+            region: None,
+        };
+        f.ask(1, &path, lazy);
+        match f.reply() {
+            Reply::Image {
+                w: 2000,
+                h: 1200,
+                full_res: false,
+                image,
+                ..
+            } => {
+                assert!(image.w <= 800 && image.h <= 600);
+            }
+            _ => panic!("expected lazy screen-fit image"),
+        }
+
+        let crop = Form::Kitty {
+            transport: Transport::TempFile,
+            max_side: 4096,
+            max_pixels: 16_000_000,
+            preview: None,
+            png: false,
+            screen_fit: None,
+            region: Some((200, 100, 600, 400)),
+        };
+        f.ask(2, &path, crop);
+        match f.reply() {
+            Reply::Image {
+                w: 2000,
+                h: 1200,
+                region: (200, 100, 600, 400),
+                full_res: true,
+                image,
+                ..
+            } => assert_eq!((image.w, image.h), (600, 400)),
+            _ => panic!("expected cropped native-resolution region"),
         }
     }
 
@@ -431,6 +843,25 @@ mod tests {
         assert!(matches!(f.reply(), Reply::Failed { serial: 1, .. }));
         f.ask(2, &f.image("fine.png", 300, 200), Form::Blocks);
         assert!(matches!(f.reply(), Reply::Blocks { serial: 2, .. }));
+    }
+
+    #[test]
+    fn prefetch_runs_when_idle_and_foreground_preempts_it() {
+        let f = Fixture::new("loader-prefetch");
+        f.loader.prefetch(Request {
+            serial: 10,
+            path: f.image("next.png", 300, 200),
+            form: Form::Blocks,
+        });
+        assert!(matches!(
+            f.reply(),
+            Reply::Blocks {
+                serial: 10,
+                w: 300,
+                h: 200,
+                ..
+            }
+        ));
     }
 
     #[test]

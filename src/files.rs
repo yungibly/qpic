@@ -172,6 +172,50 @@ pub fn load(path: &Path, wanted: &dyn Fn() -> bool) -> Result<DynamicImage, Stri
     Ok(img)
 }
 
+/// Checks whether `path` is a static, upright PNG that can be handed straight
+/// to a terminal supporting `f=100` without decoding its pixels. Returns
+/// `(width, height, byte_len)` on a match.
+pub fn png_passthrough(path: &Path, wanted: &dyn Fn() -> bool) -> Option<(u32, u32, u64)> {
+    if !wanted() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 24 {
+        return None;
+    }
+    let mut sig = [0u8; 8];
+    file.read_exact(&mut sig).ok()?;
+    if sig != *b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut decoder =
+        image::codecs::png::PngDecoder::new(BufReader::new(Watched { file, wanted })).ok()?;
+    if decoder.is_apng().unwrap_or(true) {
+        return None;
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    if orientation != Orientation::NoTransforms {
+        return None;
+    }
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, len))
+}
+
+/// Reads the raw bytes of `path`, stopping early if `wanted` turns false.
+pub fn read_bytes(path: &Path, wanted: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let cap = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut watched = Watched { file, wanted };
+    let mut out = Vec::with_capacity(cap.min(64 << 20));
+    watched.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// Shrinks an image to at most `max_side` pixels across and `max_pixels` in total.
 pub fn cap(img: &DynamicImage, max_side: u32, max_pixels: u64) -> Cow<'_, DynamicImage> {
     let (w, h) = (img.width().max(1) as f64, img.height().max(1) as f64);
@@ -270,5 +314,27 @@ mod tests {
         assert!(is_image(Path::new("a/B.JPG")));
         assert!(!is_image(Path::new("notes.txt")));
         assert!(!is_image(Path::new("png")));
+    }
+
+    #[test]
+    fn png_passthrough_matches_static_pngs_only() {
+        let dir = std::env::temp_dir().join(format!("qpic-png-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(12, 8, image::Rgb([1, 2, 3])));
+        let png = dir.join("shot.png");
+        let jpg = dir.join("shot.jpg");
+        img.save(&png).unwrap();
+        img.save(&jpg).unwrap();
+
+        let (w, h, len) = png_passthrough(&png, &|| true).expect("png should pass through");
+        assert_eq!((w, h), (12, 8));
+        assert_eq!(len, std::fs::metadata(&png).unwrap().len());
+        assert_eq!(png_passthrough(&png, &|| false), None);
+        assert_eq!(png_passthrough(&jpg, &|| true), None);
+        assert_eq!(read_bytes(&png, &|| true).unwrap().len() as u64, len);
+        assert!(read_bytes(&png, &|| false).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -171,11 +171,24 @@ impl Terminal {
     /// way a terminal without graphics would. `--mode kitty` makes qpic use
     /// graphics all the same, sent inline.
     fn start(dir: PathBuf, args: &[&str], stdin: Option<&[u8]>) -> Terminal {
-        Terminal::start_with(dir, args, stdin, "direct")
+        Terminal::start_configured(dir, args, stdin, "direct", false, false)
     }
 
     /// As `start`, with images sent by `transport`: "direct" or "file".
     fn start_with(dir: PathBuf, args: &[&str], stdin: Option<&[u8]>, transport: &str) -> Terminal {
+        Terminal::start_configured(dir, args, stdin, transport, false, false)
+    }
+
+    /// Starts qpic with explicit control over prefetching and whether the
+    /// simulated terminal advertises Kitty + `f=100` PNG support.
+    fn start_configured(
+        dir: PathBuf,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        transport: &str,
+        prefetch: bool,
+        reply_png: bool,
+    ) -> Terminal {
         let size = libc::winsize {
             ws_row: ROWS,
             ws_col: COLS,
@@ -211,6 +224,9 @@ impl Terminal {
             })
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        if !prefetch {
+            command.env("QPIC_PREFETCH", "0");
+        }
         // SAFETY: the closure only makes system calls. It gives the child its
         // own session with the pseudo-terminal, now its standard error, as the
         // controlling terminal, which is what /dev/tty then opens.
@@ -268,7 +284,21 @@ impl Terminal {
             dir,
         };
         terminal.wait_for("the startup query", |seen| find(seen, b"\x1b[c").is_some());
-        terminal.press(b"\x1b[?62;c");
+        if reply_png {
+            let seen = terminal.seen();
+            let text = String::from_utf8_lossy(&seen);
+            let mut reply = String::new();
+            for part in text.split("\x1b_Gi=").skip(1) {
+                let id: String = part.chars().take_while(char::is_ascii_digit).collect();
+                if part.contains(",a=q,t=d,f=24;") || part.contains(",a=q,t=d,f=100;") {
+                    reply.push_str(&format!("\x1b_Gi={id};OK\x1b\\"));
+                }
+            }
+            reply.push_str("\x1b[?62;c");
+            terminal.press(reply.as_bytes());
+        } else {
+            terminal.press(b"\x1b[?62;c");
+        }
         terminal
     }
 
@@ -722,6 +752,104 @@ fn an_image_that_changed_while_on_screen_loads_again() {
         bar.contains("01.png   1250×800") && !bar.contains("loading")
     });
     assert_eq!(uploads(&term.seen()), [(1201, 800), (1250, 800)]);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn png_passthrough_sends_format_100_when_terminal_supports_it() {
+    let dir = folder("png-pass");
+    plain_images(&dir, 1);
+    let mut term = Terminal::start_configured(dir, &["."], None, "direct", false, true);
+    term.wait_for_image("01.png");
+    let seen = term.seen();
+    let text = String::from_utf8_lossy(&seen);
+    assert!(
+        text.contains(",f=100,t=d,q=1,"),
+        "expected f=100 PNG upload in {text:?}"
+    );
+    assert_eq!(count(&seen, b"\x1b_Ga=t,"), 1);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn idle_prefetch_preuploads_next_image_so_switching_is_instant() {
+    let dir = folder("prefetch");
+    plain_images(&dir, 3);
+    let mut term =
+        Terminal::start_configured(dir, &["--mode", "kitty", "."], None, "direct", true, false);
+    term.wait_for_image("01.png");
+    // While 01.png stays on screen, 02.png uploads silently in the background.
+    term.wait_for("02.png prefetched into terminal cache", |seen| {
+        uploads(seen).contains(&(1202, 800))
+    });
+    assert!(status(&term.seen()).contains("01.png"));
+    let before = uploads(&term.seen()).len();
+
+    // Switching to 02.png reuses the prefetched upload without sending it again.
+    term.press(RIGHT);
+    term.wait_for_image("02.png");
+    let after = uploads(&term.seen());
+    assert_eq!(
+        after.iter().filter(|&&d| d == (1202, 800)).count(),
+        1,
+        "02.png should only have been uploaded once (before={before}, after={after:?})"
+    );
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn lazy_screen_fit_upgrades_to_full_resolution_on_zoom() {
+    let dir = folder("lazy-zoom");
+    let img = image::RgbImage::from_pixel(3600, 2400, image::Rgb([30, 120, 200]));
+    img.save(dir.join("big.png")).unwrap();
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "big.png"], None);
+    term.wait_for_image("big.png");
+
+    // Initial upload is screen-fitted rather than the full 3600×2400.
+    let initial = uploads(&term.seen());
+    assert!(
+        !initial.contains(&(3600, 2400)),
+        "expected lazy screen-fit first, got {initial:?}"
+    );
+    assert!(initial.last().unwrap().0 <= 2400);
+
+    // Zooming to 100% triggers the full-resolution upload.
+    term.press(b"1");
+    term.wait_for("full resolution upload after zoom", |seen| {
+        uploads(seen).contains(&(3600, 2400))
+    });
+    term.wait_for_image("big.png");
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn oversized_tall_screenshot_loads_cropped_region_on_zoom() {
+    let dir = folder("tall-crop");
+    let img = image::RgbImage::from_pixel(1200, 5000, image::Rgb([60, 140, 80]));
+    img.save(dir.join("tall.png")).unwrap();
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "tall.png"], None);
+    term.wait_for_image("tall.png");
+    let initial = uploads(&term.seen());
+    let overview_w = initial.last().unwrap().0;
+    assert!(
+        overview_w < 1200,
+        "expected downscaled overview, got {initial:?}"
+    );
+
+    // Zooming to 100% loads a 1:1 native-width cropped tile (1200px wide).
+    term.press(b"1");
+    term.wait_for("native-width cropped region upload", |seen| {
+        uploads(seen).iter().any(|&(w, _)| w == 1200)
+    });
+    term.wait_for_image("tall.png");
 
     term.press(b"q");
     assert!(term.finish().0.success());
