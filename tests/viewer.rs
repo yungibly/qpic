@@ -1022,3 +1022,282 @@ fn sort_flag_and_key_reorder_images() {
     term.press(b"q");
     assert!(term.finish().0.success());
 }
+
+#[test]
+fn follow_starts_on_empty_dir_picks_up_new_and_modified_images() {
+    let dir = folder("follow");
+    let mut term = Terminal::start(dir.clone(), &["--mode", "kitty", "--follow", "."], None);
+    term.wait_for("waiting screen on empty dir", |seen| {
+        status(seen).contains("waiting…") && find(seen, b"Waiting for images").is_some()
+    });
+
+    // Drop a first screenshot into the watched folder.
+    let first = dir.join("01.png");
+    image::RgbImage::from_pixel(600, 400, image::Rgb([30, 90, 160]))
+        .save(&first)
+        .unwrap();
+    term.wait_for("01.png loaded automatically", |seen| {
+        let bar = status(seen);
+        bar.contains("01.png") && bar.contains("600×400") && !bar.contains("loading")
+    });
+
+    // Drop a second newer screenshot; --follow jumps straight to it.
+    let second = dir.join("02.png");
+    image::RgbImage::from_pixel(700, 400, image::Rgb([160, 60, 40]))
+        .save(&second)
+        .unwrap();
+    let t2 = std::time::SystemTime::now() + Duration::from_secs(5);
+    File::options()
+        .write(true)
+        .open(&second)
+        .unwrap()
+        .set_modified(t2)
+        .unwrap();
+    term.wait_for("02.png auto-followed", |seen| {
+        let bar = status(seen);
+        bar.contains("02.png") && bar.contains("700×400") && bar.contains("2/2")
+    });
+
+    // Overwrite 02.png in place with new dimensions; it reloads automatically.
+    image::RgbImage::from_pixel(760, 400, image::Rgb([40, 160, 80]))
+        .save(&second)
+        .unwrap();
+    let t3 = std::time::SystemTime::now() + Duration::from_secs(10);
+    File::options()
+        .write(true)
+        .open(&second)
+        .unwrap()
+        .set_modified(t3)
+        .unwrap();
+    term.wait_for("02.png reloaded in place", |seen| {
+        let bar = status(seen);
+        bar.contains("02.png") && bar.contains("760×400") && !bar.contains("loading")
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn ctl_socket_drives_running_viewer_show_add_focus_grid_status_quit() {
+    let dir = folder("ctl");
+    plain_images(&dir, 3);
+    let sock = dir.join("viewer.sock");
+    let sock_str = sock.to_string_lossy().into_owned();
+    let term = Terminal::start(dir.clone(), &["--mode", "kitty", "--ctl", &sock_str], None);
+    term.wait_for("waiting screen with ctl socket ready", |seen| {
+        status(seen).contains("waiting…") && sock.exists()
+    });
+
+    let ctl = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_qpic"))
+            .arg("ctl")
+            .arg(&sock)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "qpic ctl {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    assert_eq!(
+        ctl(&[
+            "show",
+            "--grid",
+            "--title",
+            "First batch",
+            "01.png",
+            "02.png"
+        ]),
+        "2 images"
+    );
+    term.wait_for("grid showing First batch", |seen| {
+        let bar = status(seen);
+        bar.contains("01.png") && bar.contains("First batch") && bar.contains("grid")
+    });
+
+    assert_eq!(
+        ctl(&["add", "--focus", "--title", "Added shot", "03.png"]),
+        "3 images"
+    );
+    term.wait_for("focused added shot", |seen| {
+        let bar = status(seen);
+        bar.contains("03.png") && bar.contains("Added shot") && bar.contains("3/3")
+    });
+
+    let st = ctl(&["status"]);
+    assert!(
+        st.starts_with("3/3\tgrid\t") && st.ends_with("03.png"),
+        "status={st:?}"
+    );
+
+    assert_eq!(ctl(&["grid", "off"]), "single");
+    term.wait_for_image("03.png");
+
+    assert_eq!(ctl(&["focus", "1"]), "01.png");
+    term.wait_for_image("01.png");
+
+    assert_eq!(ctl(&["quit"]), "bye");
+    let (exit, _) = term.finish();
+    assert!(exit.success());
+    assert!(!sock.exists());
+}
+
+#[test]
+fn pick_mode_marks_and_writes_selected_paths_to_out_file_or_cancels() {
+    let dir = folder("pick");
+    plain_images(&dir, 3);
+    let out_file = std::env::temp_dir().join(format!("qpic-picked-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out_str = out_file.to_string_lossy().into_owned();
+    let mut term = Terminal::start(
+        dir,
+        &[
+            "--mode", "kitty", "--grid", "--pick", "--out", &out_str, ".",
+        ],
+        None,
+    );
+    term.wait_for("grid picker ready", |seen| {
+        let bar = status(seen);
+        bar.contains("01.png") && bar.contains("[pick]") && bar.contains("grid")
+    });
+
+    // Mark 01.png, move to 03.png, mark 03.png, confirm with Enter.
+    term.press(b"m");
+    term.press(RIGHT);
+    term.press(RIGHT);
+    term.press(b"m");
+    term.wait_for("two images marked", |seen| status(seen).contains("[★ 2]"));
+    term.press(b"\r");
+    let (exit, _) = term.finish();
+    assert!(exit.success());
+
+    let picked = std::fs::read_to_string(&out_file).unwrap();
+    let _ = std::fs::remove_file(&out_file);
+    let lines: Vec<&str> = picked.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with("01.png"));
+    assert!(lines[1].ends_with("03.png"));
+
+    // Cancelling with q exits non-zero and writes no output file.
+    let dir2 = folder("pick-cancel");
+    plain_images(&dir2, 2);
+    let cancel_file =
+        std::env::temp_dir().join(format!("qpic-cancelled-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&cancel_file);
+    let cancel_str = cancel_file.to_string_lossy().into_owned();
+    let mut term = Terminal::start(
+        dir2,
+        &["--mode", "kitty", "--pick", "--out", &cancel_str, "."],
+        None,
+    );
+    term.wait_for_image("01.png");
+    term.press(b"q");
+    let (exit, _) = term.finish();
+    assert!(!exit.success());
+    assert!(!cancel_file.exists());
+}
+
+#[test]
+fn follow_streams_live_paths_from_stdin() {
+    let dir = folder("stream-stdin");
+    plain_images(&dir, 2);
+
+    let size = libc::winsize {
+        ws_row: ROWS,
+        ws_col: COLS,
+        ws_xpixel: COLS * 10,
+        ws_ypixel: ROWS * 20,
+    };
+    let (mut master, mut slave) = (0, 0);
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &size as *const libc::winsize as *mut libc::winsize,
+        )
+    };
+    assert_eq!(opened, 0);
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qpic"));
+    command
+        .args(["--mode", "kitty", "--follow", "-"])
+        .current_dir(&dir)
+        .env_clear()
+        .env("TERM", "xterm-256color")
+        .env("QPIC_TRANSPORT", "direct")
+        .env("QPIC_PREFETCH", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(2, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    // Drop `command` now so the parent closes its copy of the PTY slave fd.
+    drop(command);
+    let mut pipe_in = child.stdin.take().unwrap();
+
+    let shared = Arc::new(Shared {
+        seen: Mutex::new(Seen::default()),
+        changed: Condvar::new(),
+    });
+    let keys = File::from(master.try_clone().unwrap());
+    let mut output = File::from(master);
+    let theirs = shared.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = output.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let mut seen = theirs.seen();
+            seen.bytes.extend_from_slice(&buf[..n]);
+            theirs.changed.notify_all();
+        }
+    });
+
+    let mut term = Terminal {
+        child,
+        keys,
+        shared,
+        reader: Some(reader),
+        dir,
+    };
+    term.wait_for("the startup query", |seen| find(seen, b"\x1b[c").is_some());
+    term.press(b"\x1b[?62;c");
+    term.wait_for("waiting for streamed stdin", |seen| {
+        status(seen).contains("waiting…")
+    });
+
+    writeln!(pipe_in, "01.png\tFirst live shot").unwrap();
+    pipe_in.flush().unwrap();
+    term.wait_for("first streamed shot displayed", |seen| {
+        let bar = status(seen);
+        bar.contains("01.png") && bar.contains("First live shot") && bar.contains('×')
+    });
+
+    writeln!(pipe_in, "02.png\tSecond live shot").unwrap();
+    pipe_in.flush().unwrap();
+    term.wait_for("second streamed shot followed", |seen| {
+        let bar = status(seen);
+        bar.contains("02.png") && bar.contains("Second live shot") && bar.contains("2/2")
+    });
+
+    drop(pipe_in);
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
