@@ -2,15 +2,15 @@
 //! zooms by moving a placement: a source rectangle the terminal scales into
 //! a block of cells. That keeps every frame to a few dozen bytes.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
 
+use crate::deflate;
 use crate::view::Placement;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,83 +105,82 @@ pub struct Payload {
     pub format: u32,
     pub w: u32,
     pub h: u32,
-    /// Raw pixels or PNG bytes for a temporary file, or base64-encoded data
-    /// (zlib-compressed when `format != 100`) for a direct upload.
+    /// Raw pixels or a PNG file for a temporary file. For a direct upload, a
+    /// PNG file or zlib-compressed pixels, not yet in base64.
     pub data: Vec<u8>,
     pub encoded: bool,
+    /// Whether pixels sent directly may go as a PNG, which is smaller.
+    png: bool,
 }
 
 impl Payload {
-    pub fn new(format: u32, w: u32, h: u32, pixels: Vec<u8>, transport: Transport) -> Payload {
-        let encoded = transport == Transport::Direct;
-        let data = if encoded { encode(&pixels) } else { pixels };
-        Payload {
+    /// `png` says whether the terminal accepts PNG data.
+    pub fn new<'a>(
+        format: u32,
+        w: u32,
+        h: u32,
+        pixels: impl Into<Cow<'a, [u8]>>,
+        transport: Transport,
+        png: bool,
+    ) -> Payload {
+        let mut image = Payload {
             format,
             w,
             h,
-            data,
-            encoded,
-        }
-    }
-
-    /// Builds a payload directly from a borrowed pixel slice, avoiding a copy
-    /// on direct uploads.
-    pub fn from_slice(format: u32, w: u32, h: u32, pixels: &[u8], transport: Transport) -> Payload {
-        let encoded = transport == Transport::Direct;
-        let data = if encoded {
-            encode(pixels)
-        } else {
-            pixels.to_vec()
+            data: Vec::new(),
+            encoded: false,
+            png,
         };
-        Payload {
-            format,
-            w,
-            h,
-            data,
-            encoded,
+        // A direct upload only needs to borrow the pixels.
+        let pixels = pixels.into();
+        match transport {
+            Transport::Direct => image.compress(&pixels),
+            Transport::TempFile => image.data = pixels.into_owned(),
         }
+        image
     }
 
     /// Wraps an already-encoded PNG file (`f=100`) without re-compressing it.
     pub fn new_png(w: u32, h: u32, png: Vec<u8>, transport: Transport) -> Payload {
-        let encoded = transport == Transport::Direct;
-        let data = if encoded {
-            STANDARD.encode(&png).into_bytes()
-        } else {
-            png
-        };
         Payload {
             format: 100,
             w,
             h,
-            data,
-            encoded,
+            data: png,
+            encoded: transport == Transport::Direct,
+            png: true,
         }
     }
 
     /// Turns raw pixels or PNG bytes into a direct upload, for when a temporary
     /// file fails.
     pub fn encode(&mut self) {
-        if !self.encoded {
-            self.data = if self.format == 100 {
-                STANDARD.encode(&self.data).into_bytes()
-            } else {
-                encode(&self.data)
-            };
-            self.encoded = true;
+        if self.encoded {
+            return;
         }
+        if self.format == 100 {
+            self.encoded = true;
+        } else {
+            let pixels = std::mem::take(&mut self.data);
+            self.compress(&pixels);
+        }
+    }
+
+    /// Makes `pixels` the direct upload this image is sent as.
+    fn compress(&mut self, pixels: &[u8]) {
+        if self.png {
+            self.data = deflate::png(self.w, self.h, self.format == 32, pixels);
+            self.format = 100;
+        } else {
+            self.data = deflate::zlib(pixels);
+        }
+        self.encoded = true;
     }
 }
 
-/// Compresses pixels into the text a direct upload carries.
-fn encode(pixels: &[u8]) -> Vec<u8> {
-    let mut z = ZlibEncoder::new(Vec::with_capacity(pixels.len() / 2), Compression::fast());
-    let _ = z.write_all(pixels);
-    STANDARD.encode(z.finish().unwrap_or_default()).into_bytes()
-}
-
-/// How much of an encoded image one escape code of a direct upload carries.
-pub const CHUNK: usize = 4096;
+/// How much of an image's data one escape code of a direct upload carries: 4096
+/// bytes once in base64, the most the protocol allows.
+pub const CHUNK: usize = 3072;
 
 /// Writes the escape code that carries an encoded image's data from `offset`
 /// on, and returns where the next one starts: the data's length once it has
@@ -202,7 +201,9 @@ pub fn direct_chunk(out: &mut Vec<u8>, id: u32, image: &Payload, offset: usize) 
     } else {
         write!(out, "\x1b_Gm={more},q=1;")
     };
-    out.extend_from_slice(&image.data[offset..end]);
+    let start = out.len();
+    out.resize(start + (end - offset).div_ceil(3) * 4, 0);
+    let _ = STANDARD.encode_slice(&image.data[offset..end], &mut out[start..]);
     out.extend_from_slice(b"\x1b\\");
     end
 }
@@ -255,7 +256,7 @@ mod tests {
         let pixels: Vec<u8> = (0..200_000u32)
             .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
             .collect();
-        let image = Payload::new(24, 400, 166, pixels.clone(), Transport::Direct);
+        let image = Payload::new(24, 400, 166, &pixels, Transport::Direct, false);
         let (mut chunks, mut offset) = (Vec::new(), 0);
         while offset < image.data.len() {
             let mut chunk = Vec::new();
@@ -288,13 +289,37 @@ mod tests {
 
     #[test]
     fn a_temporary_file_payload_keeps_the_pixels_until_encoded() {
-        let mut image = Payload::new(24, 2, 1, vec![1, 2, 3, 4, 5, 6], Transport::TempFile);
+        let mut image = Payload::new(24, 2, 1, vec![1, 2, 3, 4, 5, 6], Transport::TempFile, false);
         assert_eq!((image.encoded, image.data.len()), (false, 6));
         image.encode();
         assert!(image.encoded);
         let mut chunk = Vec::new();
         assert_eq!(direct_chunk(&mut chunk, 9, &image, 0), image.data.len());
         assert!(chunk.starts_with(b"\x1b_Ga=t,i=9,f=24,s=2,v=1,o=z,t=d,q=1,m=0;"));
+    }
+
+    #[test]
+    fn pixels_go_directly_as_a_png_where_the_terminal_takes_one() {
+        let pixels: Vec<u8> = (0..90 * 60 * 4).map(|i| (i * 7 / 5) as u8).collect();
+        let decode = |image: &Payload| {
+            assert_eq!((image.format, image.encoded), (100, true));
+            let img = image::load_from_memory_with_format(&image.data, image::ImageFormat::Png);
+            img.unwrap().into_bytes()
+        };
+        let rgba = Payload::new(32, 90, 60, &pixels, Transport::Direct, true);
+        assert_eq!(decode(&rgba), pixels);
+        let rgb = Payload::new(24, 120, 60, &pixels, Transport::Direct, true);
+        assert_eq!(decode(&rgb), pixels);
+        let mut chunk = Vec::new();
+        direct_chunk(&mut chunk, 4, &rgb, 0);
+        assert!(chunk.starts_with(b"\x1b_Ga=t,i=4,f=100,t=d,q=1,m="));
+
+        // A temporary file still gets the pixels as they are.
+        let mut file = Payload::new(24, 120, 60, &pixels, Transport::TempFile, true);
+        assert_eq!((file.format, file.encoded), (24, false));
+        assert_eq!(file.data, pixels);
+        file.encode();
+        assert_eq!(decode(&file), pixels);
     }
 
     #[test]

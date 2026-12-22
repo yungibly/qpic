@@ -243,6 +243,7 @@ dependencies = [
  "image",
  "libc",
  "signal-hook",
+ "zlib-rs",
 ]
 
 [[package]]

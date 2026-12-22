@@ -109,6 +109,22 @@ fn uploads(seen: &[u8]) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// The last image qpic sent inline as PNG data.
+fn last_png(seen: &[u8]) -> image::DynamicImage {
+    let text = String::from_utf8_lossy(seen);
+    let upload = text.rsplit("\x1b_Ga=t,").next().unwrap();
+    assert!(upload.contains(",f=100,t=d,"), "not a PNG: {upload:.80}");
+    // The first escape code's keys are cut off here. More codes carry the rest.
+    let codes = std::iter::once(upload).chain(upload.split("\x1b_Gm=").skip(1));
+    let base64: String = codes
+        .map(|code| &code[code.find(';').unwrap() + 1..code.find('\x1b').unwrap()])
+        .collect();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(base64)
+        .unwrap();
+    image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap()
+}
+
 /// The id qpic gave the image it uploaded last.
 fn last_upload_id(seen: &[u8]) -> String {
     let text = String::from_utf8_lossy(seen);
@@ -773,6 +789,43 @@ fn png_passthrough_sends_format_100_when_terminal_supports_it() {
         "expected f=100 PNG upload in {text:?}"
     );
     assert_eq!(count(&seen, b"\x1b_Ga=t,"), 1);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn a_jpeg_goes_out_as_a_lossless_png_when_the_terminal_takes_one() {
+    let dir = folder("jpeg-as-png");
+    let path = dir.join("photo.jpg");
+    let img = image::RgbImage::from_fn(1101, 801, |x, y| {
+        image::Rgb([(x / 4) as u8, (y / 3) as u8, (x * y / 900) as u8])
+    });
+    img.save(&path).unwrap();
+    let pixels = image::open(&path).unwrap();
+
+    let mut term = Terminal::start_configured(dir, &["."], None, "direct", false, true);
+    term.wait_for_image("photo.jpg");
+    let seen = term.seen();
+    assert_eq!(count(&seen, b"\x1b_Ga=t,"), 1);
+    let sent = last_png(&seen);
+    assert_eq!((sent.width(), sent.height()), (1101, 801));
+    assert!(sent == pixels, "the pixels changed on their way");
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn a_terminal_that_refuses_png_data_gets_compressed_pixels() {
+    let dir = folder("jpeg-as-pixels");
+    let img = image::RgbImage::from_pixel(1101, 801, image::Rgb([90, 40, 160]));
+    img.save(dir.join("photo.jpg")).unwrap();
+    let mut term = Terminal::start(dir, &["--mode", "kitty", "."], None);
+    term.wait_for_image("photo.jpg");
+    let seen = term.seen();
+    assert_eq!(uploads(&seen), [(1101, 801)]);
+    assert_eq!(count(&seen, b",f=24,s=1101,v=801,o=z,t=d,"), 1);
 
     term.press(b"q");
     assert!(term.finish().0.success());

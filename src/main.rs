@@ -1,6 +1,7 @@
 mod app;
 mod blocks;
 mod ctl;
+mod deflate;
 mod files;
 mod grid;
 mod input;

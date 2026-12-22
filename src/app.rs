@@ -2390,9 +2390,9 @@ impl App {
             .collect();
         let mtimes = paths.iter().map(|path| modified(path)).collect();
         self.grid_asked.insert(row, mtimes);
-        let (transport, blocks) = match self.backend {
-            Backend::Kitty { transport, .. } => (transport, false),
-            Backend::Blocks { .. } => (Transport::Direct, true),
+        let (transport, png, blocks) = match self.backend {
+            Backend::Kitty { transport, png, .. } => (transport, png, false),
+            Backend::Blocks { .. } => (Transport::Direct, false, true),
         };
         self.serial += 1;
         self.loader.request_grid_row(GridRowRequest {
@@ -2401,6 +2401,7 @@ impl App {
             paths,
             spec: self.grid_layout.row_spec(),
             transport,
+            png,
             blocks,
         });
         self.grid_loading = Some((self.serial, row));
@@ -2732,7 +2733,7 @@ impl App {
             }
         }
         let before = up.offset;
-        let mut code = Vec::with_capacity(kitty::CHUNK + 64);
+        let mut code = Vec::with_capacity(kitty::CHUNK / 3 * 4 + 64);
         up.offset = kitty::direct_chunk(&mut code, up.id, &up.image, up.offset);
         self.tty.write_all(&code)?;
         let total = up.image.data.len();
