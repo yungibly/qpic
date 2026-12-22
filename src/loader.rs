@@ -13,12 +13,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use image::DynamicImage;
-use image::imageops::FilterType;
 
 use crate::blocks::Pyramid;
 use crate::files;
 use crate::grid::{self, RowSpec};
 use crate::kitty::{Payload, Transport};
+use crate::pixels;
 use crate::term::Waker;
 
 /// The loader thread's name, which the panic hook knows it by.
@@ -367,8 +367,7 @@ fn prepare_grid_row(
         return Ok(());
     }
     if req.blocks {
-        let img = DynamicImage::ImageRgb8(strip);
-        let pyramid = Pyramid::new(&img);
+        let pyramid = Pyramid::new(strip.into());
         if wanted() {
             send(Reply::GridRowBlocks {
                 serial: req.serial,
@@ -419,7 +418,7 @@ fn prepare(
                     return Ok(());
                 }
                 if let Some((pw, ph)) = preview.and_then(|b| preview_size(&img, b)) {
-                    let image = payload(&img.thumbnail_exact(pw, ph), Transport::Direct);
+                    let image = payload(&pixels::resize_exact(&img, pw, ph), Transport::Direct);
                     send(Reply::Preview {
                         serial,
                         w,
@@ -458,7 +457,7 @@ fn prepare(
     let (w, h) = (img.width(), img.height());
     match request.form {
         Form::Blocks => {
-            let pyramid = Pyramid::new(&img);
+            let pyramid = Pyramid::new(img);
             if !wanted() {
                 return Ok(());
             }
@@ -483,7 +482,7 @@ fn prepare(
                 let y = ry.min(h.saturating_sub(1));
                 let cw = rw.min(w.saturating_sub(x)).max(1);
                 let ch = rh.min(h.saturating_sub(y)).max(1);
-                let cropped = img.crop_imm(x, y, cw, ch);
+                let cropped = pixels::crop(&img, x, y, cw, ch);
                 let capped = files::cap(&cropped, max_side, max_pixels);
                 let full_res = capped.width() == cw && capped.height() == ch;
                 if !wanted() {
@@ -502,12 +501,12 @@ fn prepare(
             }
 
             if let Some((sw, sh)) = screen_fit_size(w, h, screen_fit, max_side, max_pixels) {
-                let scaled = img.thumbnail(sw, sh);
+                let scaled = pixels::resize(&img, sw, sh);
                 if !wanted() {
                     return Ok(());
                 }
                 if let Some((pw, ph)) = preview.and_then(|bounds| preview_size(&scaled, bounds)) {
-                    let image = payload(&scaled.thumbnail_exact(pw, ph), Transport::Direct);
+                    let image = payload(&pixels::resize_exact(&scaled, pw, ph), Transport::Direct);
                     send(Reply::Preview {
                         serial,
                         w,
@@ -536,7 +535,7 @@ fn prepare(
             let full_res = full.width() >= w && full.height() >= h;
             if let Some((pw, ph)) = preview.and_then(|bounds| preview_size(&full, bounds)) {
                 // Always direct: a preview only helps where sending is slow.
-                let image = payload(&full.thumbnail_exact(pw, ph), Transport::Direct);
+                let image = payload(&pixels::resize_exact(&full, pw, ph), Transport::Direct);
                 send(Reply::Preview {
                     serial,
                     w,
@@ -605,8 +604,7 @@ fn fit(img: &DynamicImage, max_side: u32, max_pixels: u64) -> Cow<'_, DynamicIma
     if factor < 2 {
         return full;
     }
-    let (w, h) = (full.width() * factor, full.height() * factor);
-    Cow::Owned(full.resize_exact(w, h, FilterType::Nearest))
+    Cow::Owned(pixels::enlarge(&full, factor))
 }
 
 /// The size of a preview of `full` that fits in `bounds`, if one is worth
@@ -625,26 +623,14 @@ fn preview_size(full: &DynamicImage, bounds: (u32, u32)) -> Option<(u32, u32)> {
     Some((side(w), side(h)))
 }
 
-fn is_opaque_rgba(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
-}
-
-fn strip_alpha(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for p in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&p[..3]);
-    }
-    rgb
-}
-
 fn payload(img: &DynamicImage, transport: Transport) -> Payload {
     let (w, h) = (img.width(), img.height());
     match img {
         DynamicImage::ImageRgb8(buf) => Payload::from_slice(24, w, h, buf.as_raw(), transport),
         DynamicImage::ImageRgba8(buf) => {
             let raw = buf.as_raw();
-            if is_opaque_rgba(raw) {
-                Payload::new(24, w, h, strip_alpha(raw), transport)
+            if pixels::is_opaque(raw) {
+                Payload::new(24, w, h, pixels::strip_alpha(raw), transport)
             } else {
                 Payload::from_slice(32, w, h, raw, transport)
             }
@@ -652,8 +638,8 @@ fn payload(img: &DynamicImage, transport: Transport) -> Payload {
         other if other.color().has_alpha() => {
             let rgba = other.to_rgba8();
             let raw = rgba.as_raw();
-            if is_opaque_rgba(raw) {
-                Payload::new(24, w, h, strip_alpha(raw), transport)
+            if pixels::is_opaque(raw) {
+                Payload::new(24, w, h, pixels::strip_alpha(raw), transport)
             } else {
                 Payload::new(32, w, h, rgba.into_raw(), transport)
             }

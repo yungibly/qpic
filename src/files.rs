@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
+use crate::pixels;
+
 const EXTENSIONS: &[&str] = &[
     "bmp", "gif", "ico", "jfif", "jpe", "jpeg", "jpg", "pam", "pbm", "pgm", "png", "pnm", "ppm",
     "qoi", "tga", "tif", "tiff", "webp",
@@ -349,9 +351,8 @@ pub fn load(path: &Path, wanted: &dyn Fn() -> bool) -> Result<DynamicImage, Stri
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    img.apply_orientation(orientation);
-    Ok(img)
+    let img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    Ok(pixels::orient(img, orientation))
 }
 
 /// Checks whether `path` is a static, upright PNG that can be handed straight
@@ -406,7 +407,7 @@ pub fn cap(img: &DynamicImage, max_side: u32, max_pixels: u64) -> Cow<'_, Dynami
         return Cow::Borrowed(img);
     }
     let (nw, nh) = (((w * scale) as u32).max(1), ((h * scale) as u32).max(1));
-    Cow::Owned(img.thumbnail(nw, nh))
+    Cow::Owned(pixels::resize(img, nw, nh))
 }
 
 #[cfg(test)]
