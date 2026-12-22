@@ -73,18 +73,21 @@ fn count(haystack: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
-/// The status bar as last drawn.
-fn status(seen: &[u8]) -> String {
+/// The status bar as last drawn. One that has only arrived in part doesn't
+/// count: it may be about to say that the image is still loading.
+fn status(mut seen: &[u8]) -> String {
     let start = format!("\x1b[{ROWS};1H\x1b[0;7m");
-    let Some(at) = seen
+    while let Some(at) = seen
         .windows(start.len())
         .rposition(|w| w == start.as_bytes())
-    else {
-        return String::new();
-    };
-    let rest = &seen[at + start.len()..];
-    let end = find(rest, b"\x1b[0m").unwrap_or(rest.len());
-    String::from_utf8_lossy(&rest[..end]).into_owned()
+    {
+        let rest = &seen[at + start.len()..];
+        if let Some(end) = find(rest, b"\x1b[0m") {
+            return String::from_utf8_lossy(&rest[..end]).into_owned();
+        }
+        seen = &seen[..at];
+    }
+    String::new()
 }
 
 /// The size of every image qpic started to upload, in order.
