@@ -185,8 +185,9 @@ pub fn strip_alpha(rgba: &[u8]) -> Vec<u8> {
                 p[0], p[1], p[2], p[4], p[5], p[6], p[8], p[9], p[10], p[12], p[13], p[14],
             ];
         }
-        for (to, p) in to_rest.chunks_exact_mut(3).zip(from_rest.chunks_exact(4)) {
-            to.copy_from_slice(&p[..3]);
+        let to_rest = to_rest.as_chunks_mut::<3>().0.iter_mut();
+        for (to, p) in to_rest.zip(from_rest.as_chunks::<4>().0) {
+            *to = [p[0], p[1], p[2]];
         }
     });
     rgb
