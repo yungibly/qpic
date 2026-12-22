@@ -52,6 +52,8 @@ pub struct GridRowRequest {
     pub paths: Vec<PathBuf>,
     pub spec: RowSpec,
     pub transport: Transport,
+    /// Whether the terminal accepts PNG data (`f=100`) directly.
+    pub png: bool,
     pub blocks: bool,
 }
 
@@ -377,7 +379,7 @@ fn prepare_grid_row(
         }
     } else {
         let (w, h) = strip.dimensions();
-        let image = Payload::from_slice(24, w, h, strip.as_raw(), req.transport);
+        let image = Payload::new(24, w, h, strip.as_raw(), req.transport, req.png);
         if wanted() {
             send(Reply::GridRow {
                 serial: req.serial,
@@ -418,7 +420,8 @@ fn prepare(
                     return Ok(());
                 }
                 if let Some((pw, ph)) = preview.and_then(|b| preview_size(&img, b)) {
-                    let image = payload(&pixels::resize_exact(&img, pw, ph), Transport::Direct);
+                    let image =
+                        payload(&pixels::resize_exact(&img, pw, ph), Transport::Direct, true);
                     send(Reply::Preview {
                         serial,
                         w,
@@ -473,9 +476,9 @@ fn prepare(
             max_side,
             max_pixels,
             preview,
+            png,
             screen_fit,
             region,
-            ..
         } => {
             if let Some((rx, ry, rw, rh)) = region {
                 let x = rx.min(w.saturating_sub(1));
@@ -488,7 +491,7 @@ fn prepare(
                 if !wanted() {
                     return Ok(());
                 }
-                let image = payload(&capped, transport);
+                let image = payload(&capped, transport, png);
                 send(Reply::Image {
                     serial,
                     w,
@@ -506,7 +509,11 @@ fn prepare(
                     return Ok(());
                 }
                 if let Some((pw, ph)) = preview.and_then(|bounds| preview_size(&scaled, bounds)) {
-                    let image = payload(&pixels::resize_exact(&scaled, pw, ph), Transport::Direct);
+                    let image = payload(
+                        &pixels::resize_exact(&scaled, pw, ph),
+                        Transport::Direct,
+                        png,
+                    );
                     send(Reply::Preview {
                         serial,
                         w,
@@ -517,7 +524,7 @@ fn prepare(
                         return Ok(());
                     }
                 }
-                let image = payload(&scaled, transport);
+                let image = payload(&scaled, transport, png);
                 send(Reply::Image {
                     serial,
                     w,
@@ -535,7 +542,7 @@ fn prepare(
             let full_res = full.width() >= w && full.height() >= h;
             if let Some((pw, ph)) = preview.and_then(|bounds| preview_size(&full, bounds)) {
                 // Always direct: a preview only helps where sending is slow.
-                let image = payload(&pixels::resize_exact(&full, pw, ph), Transport::Direct);
+                let image = payload(&pixels::resize_exact(&full, pw, ph), Transport::Direct, png);
                 send(Reply::Preview {
                     serial,
                     w,
@@ -546,7 +553,7 @@ fn prepare(
                     return Ok(());
                 }
             }
-            let image = payload(&full, transport);
+            let image = payload(&full, transport, png);
             send(Reply::Image {
                 serial,
                 w,
@@ -623,28 +630,28 @@ fn preview_size(full: &DynamicImage, bounds: (u32, u32)) -> Option<(u32, u32)> {
     Some((side(w), side(h)))
 }
 
-fn payload(img: &DynamicImage, transport: Transport) -> Payload {
+fn payload(img: &DynamicImage, transport: Transport, png: bool) -> Payload {
     let (w, h) = (img.width(), img.height());
     match img {
-        DynamicImage::ImageRgb8(buf) => Payload::from_slice(24, w, h, buf.as_raw(), transport),
+        DynamicImage::ImageRgb8(buf) => Payload::new(24, w, h, buf.as_raw(), transport, png),
         DynamicImage::ImageRgba8(buf) => {
             let raw = buf.as_raw();
             if pixels::is_opaque(raw) {
-                Payload::new(24, w, h, pixels::strip_alpha(raw), transport)
+                Payload::new(24, w, h, pixels::strip_alpha(raw), transport, png)
             } else {
-                Payload::from_slice(32, w, h, raw, transport)
+                Payload::new(32, w, h, raw, transport, png)
             }
         }
         other if other.color().has_alpha() => {
             let rgba = other.to_rgba8();
             let raw = rgba.as_raw();
             if pixels::is_opaque(raw) {
-                Payload::new(24, w, h, pixels::strip_alpha(raw), transport)
+                Payload::new(24, w, h, pixels::strip_alpha(raw), transport, png)
             } else {
-                Payload::new(32, w, h, rgba.into_raw(), transport)
+                Payload::new(32, w, h, rgba.into_raw(), transport, png)
             }
         }
-        other => Payload::new(24, w, h, other.to_rgb8().into_raw(), transport),
+        other => Payload::new(24, w, h, other.to_rgb8().into_raw(), transport, png),
     }
 }
 
@@ -820,13 +827,40 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_row_goes_as_a_png_only_where_the_terminal_takes_one() {
+        let f = Fixture::new("loader-grid-png");
+        let path = f.image("tile.png", 640, 480);
+        for (serial, png, format) in [(1, true, 100), (2, false, 24)] {
+            f.loader.request_grid_row(GridRowRequest {
+                serial,
+                row: 0,
+                paths: vec![path.clone(), path.clone()],
+                spec: RowSpec {
+                    grid_cols: 2,
+                    strip_w: 640,
+                    strip_h: 240,
+                },
+                transport: Transport::Direct,
+                png,
+                blocks: false,
+            });
+            match f.reply() {
+                Reply::GridRow { image, .. } => {
+                    assert_eq!((image.format, image.encoded), (format, true));
+                }
+                _ => panic!("expected a grid row"),
+            }
+        }
+    }
+
+    #[test]
     fn opaque_rgba_strips_alpha_while_transparent_keeps_it() {
         let opaque = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             4,
             4,
             image::Rgba([10, 20, 30, 255]),
         ));
-        let p = payload(&opaque, Transport::TempFile);
+        let p = payload(&opaque, Transport::TempFile, true);
         assert_eq!((p.format, p.data.len()), (24, 4 * 4 * 3));
 
         let trans = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
@@ -834,7 +868,7 @@ mod tests {
             4,
             image::Rgba([10, 20, 30, 128]),
         ));
-        let p = payload(&trans, Transport::TempFile);
+        let p = payload(&trans, Transport::TempFile, true);
         assert_eq!((p.format, p.data.len()), (32, 4 * 4 * 4));
     }
 
