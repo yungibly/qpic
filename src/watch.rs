@@ -317,6 +317,9 @@ mod tests {
         assert_eq!(f.look(), ["second.png", "first.png"]);
         assert_eq!(f.watcher.folders[0].read, read);
 
+        // In truth the folder has only been like this for a moment, and may well
+        // change again at what its filesystem calls the same time.
+        f.watcher.folders[0].since = Instant::now();
         f.write("elsewhere", "x");
         assert_eq!(f.look(), ["second.png", "first.png", "third.png"]);
         fs::remove_file(f.dir.join("elsewhere")).unwrap();
