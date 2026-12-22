@@ -1301,3 +1301,219 @@ fn follow_streams_live_paths_from_stdin() {
     term.press(b"q");
     assert!(term.finish().0.success());
 }
+
+/// Puts an image into a watched folder in one step, so that qpic never sees
+/// it half written.
+fn drop_image(dir: &Path, name: &str, width: u32) {
+    let part = dir.join(format!("{name}.part"));
+    image::RgbImage::from_pixel(width, 400, image::Rgb([30, 90, 160]))
+        .save_with_format(&part, image::ImageFormat::Png)
+        .unwrap();
+    std::fs::rename(&part, dir.join(name)).unwrap();
+}
+
+#[test]
+fn a_file_added_right_after_a_look_at_the_folder_is_still_noticed() {
+    let dir = folder("watch-right-after");
+    drop_image(&dir, "01.png", 600);
+    drop_image(&dir, "02.png", 600);
+    let mut term = Terminal::start(dir.clone(), &["--mode", "kitty", "--watch", "."], None);
+    term.wait_for("both images", |seen| status(seen).contains("1/2"));
+
+    // Each arrives as soon as qpic shows that it has seen the one before.
+    for n in 3..=8 {
+        drop_image(&dir, &format!("{n:02}.png"), 600);
+        term.wait_for("the image that was added", |seen| {
+            status(seen).contains(&format!("1/{n}"))
+        });
+    }
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn an_empty_file_counts_once_it_is_filled() {
+    let dir = folder("watch-empty");
+    drop_image(&dir, "01.png", 600);
+    drop_image(&dir, "02.png", 600);
+    std::fs::write(dir.join("03.png"), b"").unwrap();
+    let mut term = Terminal::start(dir.clone(), &["--mode", "kitty", "--watch", "."], None);
+    // It is in the list at first, until qpic has had a look at it.
+    term.wait_for("the empty file left out", |seen| {
+        status(seen).contains("1/2")
+    });
+
+    // The folder doesn't change when the file is filled.
+    let bytes = std::fs::read(dir.join("02.png")).unwrap();
+    std::fs::write(dir.join("03.png"), bytes).unwrap();
+    term.wait_for("the file that was filled", |seen| {
+        status(seen).contains("1/3")
+    });
+
+    term.press(b"\x1b[F");
+    term.wait_for_image("03.png");
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn a_removed_file_disappears_and_the_next_one_takes_its_place() {
+    let dir = folder("watch-removed");
+    plain_images(&dir, 4);
+    let mut term = Terminal::start(dir.clone(), &["--mode", "kitty", "--watch", "."], None);
+    term.wait_for_image("01.png");
+    term.press(RIGHT);
+    term.wait_for_image("02.png");
+
+    // One before the image on screen changes no more than its place.
+    std::fs::remove_file(dir.join("01.png")).unwrap();
+    term.wait_for("02.png in first place", |seen| {
+        status(seen).contains("02.png") && status(seen).contains("1/3")
+    });
+    assert_eq!(uploads(&term.seen()), [(1201, 800), (1202, 800)]);
+
+    std::fs::remove_file(dir.join("02.png")).unwrap();
+    term.wait_for_image("03.png");
+    assert!(status(&term.seen()).contains("1/2"));
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn removing_an_image_that_is_being_sent_ahead_of_time_is_fine() {
+    let dir = folder("watch-removed-prefetch");
+    plain_images(&dir, 2);
+    noise_image(&dir.join("03.png"));
+    let mut term = Terminal::start_configured(
+        dir.clone(),
+        &["--mode", "kitty", "--watch", "."],
+        None,
+        "direct",
+        true,
+        false,
+    );
+    term.pause_at(b",s=1300,v=1000,");
+    term.wait_until_paused();
+    std::fs::remove_file(dir.join("03.png")).unwrap();
+    // qpic is waiting for its output to be read. By the time this is over it
+    // is due to look at the folder, which it then does in mid-upload.
+    std::thread::sleep(Duration::from_millis(500));
+    term.resume();
+    term.wait_for("the image gone", |seen| status(seen).contains("1/2"));
+
+    drop_image(&dir, "04.png", 600);
+    term.wait_for("a new image after that", |seen| {
+        status(seen).contains("1/3")
+    });
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn a_broken_file_opens_once_it_has_been_replaced() {
+    let dir = folder("watch-broken");
+    std::fs::write(dir.join("01.png"), b"not an image").unwrap();
+    let mut term = Terminal::start(dir.clone(), &["--mode", "kitty", "--watch", "."], None);
+    term.wait_for("the error", |seen| status(seen).contains("can't open"));
+    drop_image(&dir, "01.png", 600);
+    term.wait_for_image("01.png   600×400");
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+/// How many times qpic has placed an image on screen.
+fn placements(seen: &[u8]) -> usize {
+    count(seen, b"\x1b_Ga=p,")
+}
+
+#[test]
+fn an_image_added_to_the_grid_uploads_only_the_row_it_is_in() {
+    let dir = folder("grid-follow");
+    for n in 1..=10 {
+        drop_image(&dir, &format!("{n:02}.png"), 600);
+    }
+    let mut term = Terminal::start(
+        dir.clone(),
+        &["--mode", "kitty", "--grid", "--follow", "."],
+        None,
+    );
+    // Ten images are in rows of four.
+    term.wait_for("all three rows", |seen| placements(seen) >= 3);
+    assert_eq!(uploads(&term.seen()).len(), 3);
+
+    // The third row fills up, and then a fourth one starts.
+    for (n, rows) in [(11, 4), (12, 5), (13, 6)] {
+        let shown = placements(&term.seen());
+        drop_image(&dir, &format!("{n}.png"), 600);
+        term.wait_for("the row with the new image", |seen| {
+            status(seen).contains(&format!("{n}.png"))
+                && uploads(seen).len() >= rows
+                && placements(seen) > shown
+        });
+    }
+
+    term.press(b"q");
+    let (exit, seen) = term.finish();
+    assert!(exit.success());
+    assert_eq!(uploads(&seen).len(), 6);
+}
+
+#[test]
+fn an_image_that_changes_while_its_row_is_on_its_way_is_drawn_again() {
+    let dir = folder("grid-changed-on-its-way");
+    noise_image(&dir.join("01.png"));
+    let mut term = Terminal::start(
+        dir.clone(),
+        &["--mode", "kitty", "--grid", "--watch", "."],
+        None,
+    );
+    term.pause_at(b"\x1b_Ga=t,");
+    term.wait_until_paused();
+    drop_image(&dir, "01.png", 600);
+    term.resume();
+    term.wait_for("the row with the image as it is now", |seen| {
+        uploads(seen).len() == 2
+    });
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn showing_another_list_keeps_the_images_that_are_in_both() {
+    let dir = folder("ctl-again");
+    plain_images(&dir, 3);
+    let sock = dir.join("viewer.sock");
+    let sock_str = sock.to_string_lossy().into_owned();
+    let term = Terminal::start(dir.clone(), &["--mode", "kitty", "--ctl", &sock_str], None);
+    term.wait_for("the socket", |seen| {
+        status(seen).contains("waiting…") && sock.exists()
+    });
+    let ctl = |args: &[&str]| {
+        let sent = Command::new(env!("CARGO_BIN_EXE_qpic"))
+            .arg("ctl")
+            .arg(&sock)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(sent.status.success(), "qpic ctl {args:?} failed");
+    };
+
+    ctl(&["show", "01.png", "02.png"]);
+    term.wait_for_image("01.png");
+    ctl(&["show", "02.png", "03.png", "01.png"]);
+    term.wait_for_image("02.png");
+    ctl(&["show", "01.png"]);
+    term.wait_for_image("01.png");
+    assert_eq!(uploads(&term.seen()), [(1201, 800), (1202, 800)]);
+
+    // One that has changed since is loaded again.
+    drop_image(&dir, "02.png", 600);
+    ctl(&["show", "02.png"]);
+    term.wait_for_image("02.png   600×400");
+
+    ctl(&["quit"]);
+    assert!(term.finish().0.success());
+}

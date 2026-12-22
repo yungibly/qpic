@@ -9,6 +9,7 @@ mod loader;
 mod pixels;
 mod term;
 mod view;
+mod watch;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

@@ -1,7 +1,6 @@
 //! Finding images to show, and decoding them.
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -14,6 +13,10 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 use crate::pixels;
+
+/// Looking for this many names one by one takes less time than sorting out
+/// the names of the whole list.
+const FEW: usize = 8;
 
 const EXTENSIONS: &[&str] = &[
     "bmp", "gif", "ico", "jfif", "jpe", "jpeg", "jpg", "pam", "pbm", "pgm", "png", "pnm", "ppm",
@@ -124,13 +127,10 @@ pub fn collect(
     let missing = |p: &Path| format!("{}: no such file or directory", p.display());
     if let ([only], false) = (args, as_listed) {
         if only.path.is_dir() {
-            let mut list =
+            let list =
                 list_dir(&only.path, sort).map_err(|e| format!("{}: {e}", only.path.display()))?;
             if list.is_empty() {
                 return Err(format!("{}: no images found", only.path.display()));
-            }
-            if sort != SortOrder::Default {
-                sort_items(&mut list, sort);
             }
             return Ok((list, 0));
         }
@@ -154,32 +154,28 @@ pub fn collect(
 
     let mut list = Vec::new();
     for arg in args {
-        if arg.path.is_dir() {
-            list.extend(
-                list_dir(&arg.path, sort).map_err(|e| format!("{}: {e}", arg.path.display()))?,
-            );
-        } else if arg.path.exists() {
-            list.push(arg.clone());
-        } else {
-            return Err(missing(&arg.path));
+        match std::fs::metadata(&arg.path) {
+            // Any other order applies to the whole list, below.
+            Ok(meta) if meta.is_dir() => list.extend(
+                list_dir(&arg.path, SortOrder::Name)
+                    .map_err(|e| format!("{}: {e}", arg.path.display()))?,
+            ),
+            Ok(_) => list.push(arg.clone()),
+            Err(_) => return Err(missing(&arg.path)),
         }
     }
     if list.is_empty() {
         return Err("no images found".into());
     }
-    if sort != SortOrder::Default {
-        sort_items(&mut list, sort);
-    }
+    sort_items(&mut list, sort);
     Ok((list, 0))
 }
 
+/// The images in a folder, sorted by name unless `sort` says otherwise.
 pub fn list_dir(dir: &Path, sort: SortOrder) -> io::Result<Vec<Item>> {
-    let mut list: Vec<Item> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.path())
-        .filter(|p| is_image(p) && p.is_file())
-        .map(Item::new)
+    let mut list: Vec<Item> = read_dir(dir)?
+        .filter(|(path, regular)| *regular || path.is_file())
+        .map(|(path, _)| Item::new(path))
         .collect();
     sort_items(
         &mut list,
@@ -192,59 +188,93 @@ pub fn list_dir(dir: &Path, sort: SortOrder) -> io::Result<Vec<Item>> {
     Ok(list)
 }
 
-pub fn sort_items(list: &mut [Item], order: SortOrder) {
-    let cmp_name = |a: &Item, b: &Item| {
-        let (an, bn) = (
-            a.path.file_name().unwrap_or_default(),
-            b.path.file_name().unwrap_or_default(),
-        );
-        natural_cmp(&an.to_string_lossy(), &bn.to_string_lossy()).then_with(|| a.path.cmp(&b.path))
-    };
-    match order {
-        SortOrder::Default => {}
-        SortOrder::Name => list.sort_by(cmp_name),
-        SortOrder::Newest | SortOrder::Oldest => {
-            let mtime = |p: &Path| -> SystemTime {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(UNIX_EPOCH)
-            };
-            let newest = order == SortOrder::Newest;
-            let mut keyed: Vec<(SystemTime, Item)> = list
-                .iter()
-                .cloned()
-                .map(|item| (mtime(&item.path), item))
-                .collect();
-            keyed.sort_by(|(ta, a), (tb, b)| {
-                let ord = if newest { tb.cmp(ta) } else { ta.cmp(tb) };
-                ord.then_with(|| cmp_name(a, b))
-            });
-            for (slot, (_, item)) in list.iter_mut().zip(keyed) {
-                *slot = item;
-            }
+/// What a folder lists under an image's name, leaving out hidden files, and
+/// whether the listing itself says it is a regular file. If not, it is a
+/// link, which may lead to one. Asking about each file instead would make
+/// opening a big folder slow, most of all over a network.
+pub fn read_dir(dir: &Path) -> io::Result<impl Iterator<Item = (PathBuf, bool)>> {
+    Ok(std::fs::read_dir(dir)?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name.as_bytes().starts_with(b".") || !is_image(Path::new(&name)) {
+            return None;
         }
+        let kind = entry.file_type().ok()?;
+        (kind.is_file() || kind.is_symlink()).then(|| (entry.path(), kind.is_file()))
+    }))
+}
+
+/// Sorts a list. If that moved anything, returns where each image went, by
+/// where it was.
+pub fn sort_items(list: &mut [Item], order: SortOrder) -> Option<Vec<usize>> {
+    if order == SortOrder::Default {
+        return None;
     }
+    let time = |path: &Path| match order {
+        SortOrder::Newest | SortOrder::Oldest => std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH),
+        _ => UNIX_EPOCH,
+    };
+    let mut keyed: Vec<(SystemTime, Vec<u8>, usize)> = list
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let name = item.path.file_name().unwrap_or_default();
+            (time(&item.path), natural_key(name.as_bytes()), i)
+        })
+        .collect();
+    keyed.sort_by(|(ta, a, i), (tb, b, j)| {
+        let by_time = match order {
+            SortOrder::Newest => tb.cmp(ta),
+            _ => ta.cmp(tb),
+        };
+        by_time
+            .then_with(|| a.cmp(b))
+            .then_with(|| list[*i].path.cmp(&list[*j].path))
+    });
+    if keyed.iter().enumerate().all(|(new, k)| new == k.2) {
+        return None;
+    }
+    let mut moved = vec![0; list.len()];
+    let sorted: Vec<Item> = keyed
+        .iter()
+        .enumerate()
+        .map(|(new, &(_, _, old))| {
+            moved[old] = new;
+            std::mem::replace(&mut list[old], Item::new(PathBuf::new()))
+        })
+        .collect();
+    for (slot, item) in list.iter_mut().zip(sorted) {
+        *slot = item;
+    }
+    Some(moved)
+}
+
+/// Where each path is in a list, first come first.
+pub fn places(items: &[Item]) -> HashMap<PathBuf, usize> {
+    let mut places = HashMap::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        places.entry(item.path.clone()).or_insert(i);
+    }
+    places
 }
 
 /// Short display names for a list of items, adding just enough parent path
 /// components to tell duplicate basenames apart (e.g. `before/login.png` and
 /// `after/login.png`).
 pub fn display_names(items: &[Item]) -> Vec<String> {
-    let base = |p: &Path| -> String {
-        p.file_name()
-            .unwrap_or(p.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    };
-    let mut names: Vec<String> = items.iter().map(|it| base(&it.path)).collect();
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut names: Vec<String> = items.iter().map(base_name).collect();
+    // Most names are the only one of their kind and need nothing more.
+    let mut first: HashMap<&str, usize> = HashMap::with_capacity(names.len());
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, name) in names.iter().enumerate() {
-        groups.entry(name.clone()).or_default().push(i);
+        let first = *first.entry(name).or_insert(i);
+        if first != i {
+            groups.entry(first).or_insert_with(|| vec![first]).push(i);
+        }
     }
     for indices in groups.into_values() {
-        if indices.len() <= 1 {
-            continue;
-        }
         let parts: Vec<Vec<String>> = indices
             .iter()
             .map(|&i| {
@@ -282,36 +312,55 @@ pub fn display_names(items: &[Item]) -> Vec<String> {
     names
 }
 
-/// Compares names the way people count: "img2" before "img10", ignoring case.
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
-    loop {
-        match (a.first(), b.first()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let da = a.iter().take_while(|c| c.is_ascii_digit()).count();
-                let db = b.iter().take_while(|c| c.is_ascii_digit()).count();
-                let (na, ra) = a.split_at(da);
-                let (nb, rb) = b.split_at(db);
-                let trim = |n: &'_ [u8]| -> usize { n.iter().take_while(|&&c| c == b'0').count() };
-                let (na, nb) = (&na[trim(na)..], &nb[trim(nb)..]);
-                let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                (a, b) = (ra, rb);
-            }
-            (Some(x), Some(y)) => {
-                let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                (a, b) = (&a[1..], &b[1..]);
-            }
-        }
+/// Brings the display names up to date after images were added at the end.
+/// Usually their names are new, and the others can stay as they are.
+pub fn extend_names(names: &mut Vec<String>, items: &[Item]) {
+    let known = names.len();
+    let mut clash = items.len() - known > FEW;
+    for item in items[known..].iter().take(FEW) {
+        let base = base_name(item);
+        // A name that is taken already may have its folder in front.
+        clash |= names.iter().any(|name| {
+            name.strip_suffix(&base)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+        });
+        names.push(base);
     }
+    if clash {
+        *names = display_names(items);
+    }
+}
+
+fn base_name(item: &Item) -> String {
+    let path = &item.path;
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A key that sorts names the way people count, "img2" before "img10", and
+/// ignores case. A number becomes its length and then its digits, so a longer
+/// one comes later. Comparing keys is much faster than comparing names.
+fn natural_key(mut name: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.len() + 8);
+    while let Some(&c) = name.first() {
+        if !c.is_ascii_digit() {
+            key.push(c.to_ascii_lowercase());
+            name = &name[1..];
+            continue;
+        }
+        let end = name.iter().position(|c| !c.is_ascii_digit());
+        let (number, rest) = name.split_at(end.unwrap_or(name.len()));
+        let zeros = number.iter().take_while(|&&c| c == b'0').count();
+        let digits = &number[zeros..];
+        // The zero keeps a number's place among other characters. No file
+        // name is long enough for its digits not to be counted in a byte.
+        key.extend([b'0', digits.len().min(255) as u8]);
+        key.extend_from_slice(digits);
+        name = rest;
+    }
+    key
 }
 
 /// A file that stops being readable once nobody wants what is in it.
@@ -412,7 +461,13 @@ pub fn cap(img: &DynamicImage, max_side: u32, max_pixels: u64) -> Cow<'_, Dynami
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use super::*;
+
+    fn natural_cmp(a: &str, b: &str) -> Ordering {
+        natural_key(a.as_bytes()).cmp(&natural_key(b.as_bytes()))
+    }
 
     #[test]
     fn natural_order() {
@@ -422,6 +477,75 @@ mod tests {
             names,
             vec!["a.png", "img1.png", "IMG2.png", "img02b.png", "img10.png"]
         );
+    }
+
+    #[test]
+    fn natural_order_takes_numbers_of_any_length_as_a_whole() {
+        let sorted = [
+            "",
+            "-9",
+            "2",
+            "010",
+            "10b",
+            "11",
+            "12345678901234567890",
+            "_1",
+            "a",
+            "a-1",
+            "A1b",
+            "a01c",
+            "a1é",
+            "a2",
+            "a2b1",
+            "a2b10",
+            "ab",
+            "é",
+        ];
+        let mut names = sorted.to_vec();
+        names.reverse();
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, sorted);
+        assert_eq!(natural_cmp("Img007.png", "img7.PNG"), Ordering::Equal);
+    }
+
+    #[test]
+    fn a_folder_lists_files_and_links_to_files_only() {
+        let dir = std::env::temp_dir().join(format!("qpic-kinds-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.png")).unwrap();
+        for name in ["b.png", "a.PNG", ".hidden.png", "notes.txt"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        for (target, link) in [
+            ("b.png", "link.png"),
+            ("missing.png", "dangling.png"),
+            ("folder.png", "link to folder.png"),
+            ("b.png", "no image by its name"),
+        ] {
+            std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+        }
+
+        let names: Vec<_> = list_dir(&dir, SortOrder::Default)
+            .unwrap()
+            .into_iter()
+            .map(|it| it.path.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["a.PNG", "b.png", "link.png"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sorting_tells_where_each_image_went() {
+        let list = |names: &[&str]| -> Vec<Item> {
+            names.iter().map(|n| Item::new(PathBuf::from(n))).collect()
+        };
+        let mut items = list(&["c.png", "a.png", "b.png"]);
+        assert_eq!(sort_items(&mut items, SortOrder::Default), None);
+        assert_eq!(sort_items(&mut items, SortOrder::Name), Some(vec![2, 0, 1]));
+        assert_eq!(items, list(&["a.png", "b.png", "c.png"]));
+        assert_eq!(sort_items(&mut items, SortOrder::Name), None);
+        // Files that can't be asked for a time are in order of their names.
+        assert_eq!(sort_items(&mut items, SortOrder::Newest), None);
     }
 
     #[test]
@@ -526,6 +650,33 @@ mod tests {
             display_names(&items),
             vec!["before/login.png", "after/login.png", "unique.png"]
         );
+    }
+
+    #[test]
+    fn names_added_to_a_list_come_out_as_if_named_together() {
+        let paths = [
+            "x/a.png",
+            "x/b.png",
+            "y/c.png",
+            "y/a.png",
+            "z/d.png",
+            "z/a.png",
+            "x/y/a.png",
+            "a.png",
+            "x/aa.png",
+        ];
+        let items: Vec<Item> = paths
+            .iter()
+            .map(|p| Item::new(PathBuf::from(p)))
+            .chain((0..FEW + 1).map(|i| Item::new(PathBuf::from(format!("many/{i}.png")))))
+            .collect();
+        for start in 0..items.len() {
+            for end in start..=items.len() {
+                let mut names = display_names(&items[..start]);
+                extend_names(&mut names, &items[..end]);
+                assert_eq!(names, display_names(&items[..end]), "{start} to {end}");
+            }
+        }
     }
 
     #[test]
