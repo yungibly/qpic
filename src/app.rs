@@ -18,7 +18,7 @@ use crate::files::{self, Item, SortOrder};
 use crate::grid::{Layout as GridLayout, RowSpec};
 use crate::input::{Button, Event, Key, Mouse, MouseKind, Parser};
 use crate::kitty::{self, Payload, Transport};
-use crate::loader::{Form, GridRowRequest, Loader, Reply, Request};
+use crate::loader::{Form, GridRowRequest, Loader, Reply, Request, TilesRequest};
 use crate::term::{self, Tty, Waker};
 use crate::view::{Grid, Mode, Placement, View};
 use crate::watch::Watcher;
@@ -82,8 +82,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const ESC_TIMEOUT: Duration = Duration::from_millis(40);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// While keys that switch images come closer together than this, qpic waits
-/// for them to stop before it loads anything. Keyboards repeat faster than
-/// this, so holding a key down loads only the image it ends on.
+/// for them to stop before it shows or sends anything. Keyboards repeat faster
+/// than this, so holding a key down sends only the image it ends on. That image
+/// is prepared in the meantime.
 const SETTLE: Duration = Duration::from_millis(150);
 /// How long input stays quiet before a prefetched image starts uploading in
 /// the background, so pre-uploads never compete with rapid browsing or panning.
@@ -93,6 +94,15 @@ const PREFETCH_AHEAD: usize = 2;
 /// Wait briefly after a zoom or pan stops before requesting a higher-resolution
 /// upgrade or cropped tile.
 const ZOOM_UPGRADE_DELAY: Duration = Duration::from_millis(80);
+/// How much wider and taller than the window a cropped tile is, so that small
+/// pans stay inside it.
+const CROP_ROOM: f64 = 2.0;
+/// The same for the part that goes first where sending is slow. A little more
+/// than what is visible, so that the smallest drag doesn't need another.
+const FIRST_CROP_ROOM: f64 = 1.1;
+/// How long sending all of an image may take for that to be better than only
+/// sending room to pan around what is visible.
+const QUICK: Duration = Duration::from_millis(1500);
 /// The largest image sent through a temporary file, and directly: (side, pixels).
 const FILE_LIMIT: (u32, u64) = (8192, 40_000_000);
 const DIRECT_LIMIT: (u32, u64) = (4096, 16_000_000);
@@ -162,6 +172,16 @@ enum Backend {
         truecolor: bool,
         prev: Vec<Cell>,
     },
+}
+
+/// How to make a picture sharp that was sent smaller than it is.
+enum ZoomUpgrade {
+    /// Go back to the whole image, which is sharp enough again.
+    Overview(kitty::Image),
+    /// Send the whole image at its own size.
+    Whole,
+    /// Send this `(x, y, w, h)` part of it, as it is too large to send whole.
+    Region((u32, u32, u32, u32)),
 }
 
 /// What it takes to show an image again without decoding or uploading it.
@@ -249,15 +269,26 @@ struct Loading {
     upgrade: bool,
 }
 
-/// A neighbor image being prepared in the background.
+/// What an image prepared in the background is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// To be in the terminal already when the user goes on to it.
+    Neighbor,
+    /// To pan the current picture, of which only the visible part is there.
+    Surroundings,
+}
+
+/// An image being prepared in the background.
 struct Prefetching {
+    purpose: Purpose,
     serial: u64,
     index: usize,
     modified: Option<SystemTime>,
 }
 
-/// A prepared neighbor image waiting for idle time before uploading silently.
+/// A prepared image waiting for idle time before uploading silently.
 struct ReadyPrefetch {
+    purpose: Purpose,
     index: usize,
     modified: Option<SystemTime>,
     w: u32,
@@ -304,6 +335,7 @@ enum UploadTarget {
         preview: bool,
     },
     Prefetch {
+        purpose: Purpose,
         index: usize,
         modified: Option<SystemTime>,
     },
@@ -435,6 +467,9 @@ struct App {
     grid_placed: HashMap<usize, (u32, usize)>,
     /// Grid row currently being composited by the loader: `(serial, grid_row)`.
     grid_loading: Option<(u64, usize)>,
+    /// The scroll position, layout and number of images that thumbnails were
+    /// last prepared around.
+    grid_ahead: Option<(usize, GridLayout, usize)>,
     /// The files' modification times when the loader was asked for a row. One
     /// that changes before the row is drawn has to be noticed.
     grid_asked: HashMap<usize, Vec<Option<SystemTime>>>,
@@ -464,8 +499,11 @@ struct App {
     /// The serial of the last request made of the loader.
     serial: u64,
     loading: Option<Loading>,
-    /// When to load the selected image, while keys are still switching images.
-    load_at: Option<Instant>,
+    /// Until when the selected image is held back, while keys are still
+    /// switching images.
+    hold_until: Option<Instant>,
+    /// What the loader has prepared of it by then.
+    held: Vec<Reply>,
     /// When a key last switched images.
     last_move: Option<Instant>,
     /// Direction the user last moved (+1 forward, -1 backward), for prefetching.
@@ -474,12 +512,30 @@ struct App {
     last_input: Instant,
     /// Whether idle prefetching is enabled.
     prefetch_enabled: bool,
-    /// A neighbor currently being prepared on the loader thread.
+    /// An image being prepared in the background.
     prefetching: Option<Prefetching>,
-    /// A prepared neighbor ready to upload once input goes idle.
+    /// A prepared one ready to upload once input goes idle.
     ready_prefetch: Option<ReadyPrefetch>,
     /// Indices that failed to prefetch, so we don't spin on a broken neighbor.
     prefetch_failed: HashSet<usize>,
+    /// Whether the neighbors are all taken care of, so that a drag doesn't look
+    /// at their files again for every mouse report.
+    prefetch_done: bool,
+    /// The part of the current picture last asked for to have room to pan, so
+    /// that it is asked for once even if it couldn't be as large as it should.
+    surroundings: Option<(u32, u32, u32, u32)>,
+    /// Whether room to pan has been sent for the current picture before. Once
+    /// that is used up, all of the picture goes next, rather than part after part.
+    roamed: bool,
+    /// How many times moving the current picture has cut that short. Each time
+    /// it starts all over, so it waits for ever longer pauses.
+    cut_short: u32,
+    /// How many pixels the last part of the current picture had, and how long
+    /// they took to send.
+    part_took: Option<(u64, Duration)>,
+    /// How many pixels of the current picture went out in parts, so that they
+    /// don't come to more than sending it once would have.
+    parts_sent: u64,
     /// When to check whether zooming/panning needs a higher-resolution load.
     zoom_upgrade_at: Option<Instant>,
     /// Whether switching images keeps the current zoom and pan.
@@ -575,6 +631,7 @@ impl App {
             grid_rows: Vec::new(),
             grid_placed: HashMap::new(),
             grid_loading: None,
+            grid_ahead: None,
             grid_asked: HashMap::new(),
             watch: options.watch,
             watcher: Watcher::new(options.watch_dirs),
@@ -591,7 +648,8 @@ impl App {
             loader,
             serial: 0,
             loading: None,
-            load_at: None,
+            hold_until: None,
+            held: Vec::new(),
             last_move: None,
             last_dir: 1,
             last_input: Instant::now(),
@@ -599,6 +657,12 @@ impl App {
             prefetching: None,
             ready_prefetch: None,
             prefetch_failed: HashSet::new(),
+            prefetch_done: false,
+            surroundings: None,
+            roamed: false,
+            cut_short: 0,
+            part_took: None,
+            parts_sent: 0,
             zoom_upgrade_at: None,
             zoom_locked: false,
             uploads: VecDeque::new(),
@@ -643,6 +707,16 @@ impl App {
 
     fn run(&mut self, mode: DrawMode) -> io::Result<()> {
         self.tty.write_all(term::ENTER.as_bytes())?;
+        // Over ssh the terminal takes a while to answer, long enough to decode
+        // the first image. A PNG may well go to a terminal here as it is.
+        if self.view_mode == ViewMode::Single
+            && let Some(item) = self.items.get(self.index)
+            && (!files::is_png(&item.path)
+                || mode == DrawMode::Blocks
+                || std::env::var_os("SSH_CONNECTION").is_some())
+        {
+            self.loader.warm(item.path.clone());
+        }
         let caps = self.probe()?;
         self.log(format_args!("caps {caps:?} size {:?}", self.tty.size()));
 
@@ -863,8 +937,11 @@ impl App {
             if self.view_mode == ViewMode::Grid {
                 self.step_grid_load();
             } else if !self.items.is_empty() {
-                if self.load_at.is_some_and(|at| at <= Instant::now()) {
-                    self.start_load();
+                if self.hold_until.is_some_and(|at| at <= Instant::now()) {
+                    self.hold_until = None;
+                    for reply in std::mem::take(&mut self.held) {
+                        self.take_loaded(reply);
+                    }
                 }
                 if self.zoom_upgrade_at.is_some_and(|at| at <= Instant::now()) {
                     self.zoom_upgrade_at = None;
@@ -893,7 +970,7 @@ impl App {
                 let mut consider = |d: Duration| {
                     soonest = Some(soonest.map_or(d, |cur| cur.min(d)));
                 };
-                if let Some(at) = self.load_at {
+                if let Some(at) = self.hold_until {
                     consider(at.saturating_duration_since(now));
                 }
                 if let Some(at) = self.zoom_upgrade_at {
@@ -914,11 +991,14 @@ impl App {
                 if self.view_mode == ViewMode::Single
                     && self.prefetch_enabled
                     && self.ready_prefetch.is_some()
+                    && self.zoom_upgrade_at.is_none()
                     && self.loading.is_none()
-                    && self.load_at.is_none()
                     && self.uploads.is_empty()
                 {
-                    consider(PREFETCH_IDLE.saturating_sub(self.last_input.elapsed()));
+                    consider(
+                        self.prefetch_pause()
+                            .saturating_sub(self.last_input.elapsed()),
+                    );
                 }
                 soonest
             };
@@ -994,10 +1074,32 @@ impl App {
         if up.offset > 0 {
             self.tty.write_all(kitty::ABORT)?;
             self.log(format_args!("paused background prefetch upload"));
+            if matches!(
+                up.target,
+                UploadTarget::Prefetch {
+                    purpose: Purpose::Surroundings,
+                    ..
+                }
+            ) {
+                self.cut_short += 1;
+                let pixels = up.image.w as u64 * up.image.h as u64;
+                self.parts_sent += pixels * up.offset as u64 / up.image.data.len() as u64;
+                if self.cut_short == 1 {
+                    // It may have been more than there is time for.
+                    self.surroundings = None;
+                    return Ok(());
+                }
+            }
         }
-        if let UploadTarget::Prefetch { index, modified } = up.target {
+        if let UploadTarget::Prefetch {
+            purpose,
+            index,
+            modified,
+        } = up.target
+        {
             up.offset = 0;
             self.ready_prefetch = Some(ReadyPrefetch {
+                purpose,
                 index,
                 modified,
                 w: up.w,
@@ -1055,6 +1157,10 @@ impl App {
                 // If the terminal dropped a cached/prefetched image, evict it quietly.
                 if let Some(pos) = self.cache.iter().position(|e| e.has_kitty_id(id)) {
                     let entry = self.cache.remove(pos);
+                    if !lost || self.budget <= MIN_STORAGE {
+                        // It would refuse it again.
+                        self.prefetch_failed.insert(entry.index);
+                    }
                     self.discard(entry);
                     if lost {
                         self.budget = (self.budget / 4 * 3).max(MIN_STORAGE);
@@ -1385,6 +1491,7 @@ impl App {
         if self.view_mode == ViewMode::Grid {
             self.cancel_grid_load()?;
             self.clear_grid_cache();
+            self.loader.forget_tiles();
             self.clear = true;
             self.dirty = true;
             self.step_grid_load();
@@ -1393,6 +1500,7 @@ impl App {
         }
         self.cancel_load()?;
         self.prefetch_failed.remove(&self.index);
+        self.loader.forget_decoded();
         if let Some(pos) = self.cache.iter().position(|e| e.index == self.index) {
             let entry = self.cache.remove(pos);
             self.discard(entry);
@@ -1604,6 +1712,7 @@ impl App {
         if self.items.is_empty() {
             self.cancel_load()?;
             self.cancel_grid_load()?;
+            self.zoom_upgrade_at = None;
             self.picture = Picture::Empty;
         } else if self.view_mode == ViewMode::Single && selected.is_none() {
             self.select()?;
@@ -1668,6 +1777,8 @@ impl App {
         self.prefetching = None;
         self.ready_prefetch = None;
         self.prefetch_failed.clear();
+        self.prefetch_done = false;
+        self.surroundings = None;
         self.watch_failed = None;
         self.reload_retry = self
             .reload_retry
@@ -1675,7 +1786,10 @@ impl App {
         if let Some(loading) = &mut self.loading {
             match place(loading.index) {
                 Some(index) => loading.index = index,
-                None => self.cancel_load()?,
+                None => {
+                    self.cancel_load()?;
+                    self.message = None;
+                }
             }
         }
         match std::mem::replace(&mut self.picture, Picture::Empty) {
@@ -1802,7 +1916,7 @@ impl App {
         }
 
         // 3. Reload the currently displayed single image in place if modified.
-        if self.view_mode == ViewMode::Single && self.loading.is_none() && self.load_at.is_none() {
+        if self.view_mode == ViewMode::Single && self.loading.is_none() {
             let meta = std::fs::metadata(&self.items[self.index].path).ok();
             let non_empty = meta.as_ref().is_some_and(|m| m.len() > 0);
             let cur_mod = meta.as_ref().and_then(|m| m.modified().ok());
@@ -1930,9 +2044,10 @@ impl App {
     }
 
     /// Brings the selected image to the screen. One that is cached shows at
-    /// once. Any other has to load, and the status bar names it meanwhile:
-    /// straight away after a single key, but only once the keys stop when
-    /// they come quickly, so the images passed over cost nothing.
+    /// once. Any other has to load, and the status bar names it meanwhile.
+    /// It goes to the terminal straight away after a single key, but only once
+    /// the keys stop when they come quickly, so the images passed over cost
+    /// nothing to send.
     fn select(&mut self) -> io::Result<()> {
         self.zoom_upgrade_at = None;
         self.take_replies();
@@ -1943,13 +2058,22 @@ impl App {
             || self.pending_moves();
         self.last_move = Some(now);
         let modified = self.modified(self.index);
+        self.prefetch_done = false;
+        self.drop_surroundings();
+        self.roamed = false;
+        self.cut_short = 0;
+        self.part_took = None;
+        self.parts_sent = 0;
+        if self.shown() != Some(self.index) {
+            self.loader.forget_decoded();
+        }
 
         // If a background prefetch upload for this exact image is already in
         // flight, promote it instead of aborting and starting over.
         let promote_upload = self.uploads.front().is_some_and(|up| {
             matches!(
                 up.target,
-                UploadTarget::Prefetch { index, modified: m }
+                UploadTarget::Prefetch { purpose: Purpose::Neighbor, index, modified: m }
                     if index == self.index && modified.is_some() && m == modified
             )
         });
@@ -1957,7 +2081,6 @@ impl App {
             if let Some(up) = self.uploads.front_mut() {
                 up.target = UploadTarget::Current { preview: false };
             }
-            self.load_at = None;
             self.loading = Some(Loading {
                 serial: 0,
                 index: self.index,
@@ -1982,6 +2105,7 @@ impl App {
                     && modified.is_some()
                     && entry.modified == modified =>
             {
+                self.check_sharpness();
                 return Ok(());
             }
             // An error about another image has nothing to say any more.
@@ -2022,32 +2146,43 @@ impl App {
             return Ok(());
         }
         if rapid {
-            self.message = Some("loading…".into());
-            self.load_at = Some(now + SETTLE);
-        } else {
-            // If the loader is already prefetching this exact file, promote it.
-            if let Some(pf) = self.prefetching.as_ref()
-                && pf.index == self.index
+            self.hold_until = Some(now + SETTLE);
+        }
+        // If the loader is already preparing this exact file, let it go on.
+        if let Some(pf) = self.prefetching.take_if(|pf| {
+            pf.index == self.index
+                && pf.purpose == Purpose::Neighbor
                 && modified.is_some()
                 && pf.modified == modified
-                && self.loader.promote_prefetch(pf.serial)
-            {
-                let pf = self.prefetching.take().unwrap();
-                self.loading = Some(Loading {
-                    serial: pf.serial,
-                    index: pf.index,
-                    modified: pf.modified,
-                    started: Instant::now(),
-                    previewed: false,
-                    upgrade: false,
-                });
-                self.message = Some("loading…".into());
-                self.dirty = true;
-                return Ok(());
-            }
+        }) && self.loader.promote_prefetch(pf.serial)
+        {
+            self.loading = Some(Loading {
+                serial: pf.serial,
+                index: pf.index,
+                modified: pf.modified,
+                started: Instant::now(),
+                previewed: false,
+                upgrade: false,
+            });
+            self.message = Some("loading…".into());
+        } else {
             self.start_load();
         }
         Ok(())
+    }
+
+    /// Gives up on having more of the current picture to pan in.
+    fn drop_surroundings(&mut self) {
+        self.surroundings = None;
+        let surrounds = |purpose| purpose == Purpose::Surroundings;
+        if self
+            .prefetching
+            .take_if(|pf| surrounds(pf.purpose))
+            .is_some()
+        {
+            self.loader.abandon_prefetch();
+        }
+        self.ready_prefetch.take_if(|p| surrounds(p.purpose));
     }
 
     /// Shows the selected image from the cache, if it is there and its file
@@ -2069,6 +2204,7 @@ impl App {
             self.items[index].path.display()
         ));
         self.show(entry);
+        self.check_sharpness();
         true
     }
 
@@ -2106,7 +2242,6 @@ impl App {
         region: Option<(u32, u32, u32, u32)>,
         upgrade: bool,
     ) {
-        self.load_at = None;
         self.zoom_upgrade_at = None;
         let index = self.index;
         let path = self.items[index].path.clone();
@@ -2145,6 +2280,9 @@ impl App {
             path,
             form,
         });
+        // It made way, and more to pan in depends on what comes now.
+        self.drop_surroundings();
+        self.prefetching = None;
         self.loading = Some(Loading {
             serial: self.serial,
             index,
@@ -2163,6 +2301,9 @@ impl App {
     }
 
     fn schedule_zoom_upgrade(&mut self) {
+        if self.view_mode != ViewMode::Single {
+            return;
+        }
         let needs_check = matches!(
             &self.picture,
             Picture::Ready(Entry {
@@ -2179,133 +2320,333 @@ impl App {
                 ..
             }) if *index == self.index
         );
-        if needs_check {
-            self.zoom_upgrade_at = Some(Instant::now() + ZOOM_UPGRADE_DELAY);
+        if !needs_check {
+            return;
         }
+        self.zoom_upgrade_at = Some(Instant::now() + ZOOM_UPGRADE_DELAY);
+        // Have its pixels at hand by then, unless its file can go as it is.
+        let path = &self.items[self.index].path;
+        let decodes = match self.zoom_upgrade() {
+            Some(ZoomUpgrade::Whole) => {
+                !(files::is_png(path) && matches!(self.backend, Backend::Kitty { png: true, .. }))
+            }
+            Some(ZoomUpgrade::Region(_)) => true,
+            Some(ZoomUpgrade::Overview(_)) | None => false,
+        };
+        if decodes {
+            self.loader.warm(path.clone());
+        }
+    }
+
+    /// What it would take for the picture to be sharp at this zoom, if it isn't.
+    fn zoom_upgrade(&self) -> Option<ZoomUpgrade> {
+        let (transport, _, max_side, max_pixels) = self.kitty_limits()?;
+        let pl = self.view.placement()?;
+        let Picture::Ready(entry) = &self.picture else {
+            return None;
+        };
+        let Held::Kitty {
+            img,
+            complete: true,
+            full_res,
+            overview,
+        } = entry.held
+        else {
+            return None;
+        };
+        if entry.index != self.index {
+            return None;
+        }
+        let img_scale = img.w as f64 / img.region.2.max(1) as f64;
+        if let Some(ov) = overview {
+            let ov_scale = ov.w as f64 / ov.region.2.max(1) as f64;
+            if self.view.zoom <= ov_scale * 1.1 {
+                return Some(ZoomUpgrade::Overview(ov));
+            }
+            // Still zoomed in: check if current crop covers the visible area.
+            if covers_placement(img.region, &pl) && (full_res || self.view.zoom <= img_scale * 1.15)
+            {
+                return None;
+            }
+        } else if full_res || self.view.zoom <= img_scale * 1.15 {
+            return None;
+        }
+
+        let (w, h) = (entry.w, entry.h);
+        let crop = |room| crop_region(&pl, w, h, max_side, max_pixels, room);
+        let pixels = w as u64 * h as u64;
+        let fits_whole = w <= max_side && h <= max_side && pixels <= max_pixels;
+        let roomy = crop(CROP_ROOM);
+        // Where sending is slow, what is visible goes first, and the rest once
+        // there is nothing better to do. When moving on time and again leaves
+        // no time for that, it goes as soon as that is the cheaper way.
+        let all = if fits_whole { pixels } else { area(roomy) };
+        let visible = (self.prefetch_enabled && transport == Transport::Direct)
+            .then(|| crop(FIRST_CROP_ROOM))
+            .filter(|r| {
+                (self.parts_sent + area(*r)) * 2 < all || !fits_whole && self.parts_sent == 0
+            });
+        let region = match visible {
+            Some(region) => region,
+            None if fits_whole => return Some(ZoomUpgrade::Whole),
+            None => roomy,
+        };
+        // One that the limits keep from covering the window would never show.
+        (img.region != region && covers_placement(region, &pl))
+            .then_some(ZoomUpgrade::Region(region))
+    }
+
+    /// Has the picture sharpened if it was put up with less than its zoom needs.
+    fn check_sharpness(&mut self) {
+        if self.zoom_upgrade().is_some() {
+            self.schedule_zoom_upgrade();
+        }
+    }
+
+    /// The part of the image to have in the terminal so that the picture can be
+    /// panned, when it is zoomed in and only has what is visible.
+    fn more_surroundings(&self) -> Option<(u32, u32, u32, u32)> {
+        let (transport, _, max_side, max_pixels) = self.kitty_limits()?;
+        let pl = self.view.placement()?;
+        let Picture::Ready(entry) = &self.picture else {
+            return None;
+        };
+        let Held::Kitty {
+            img,
+            overview: Some(_),
+            ..
+        } = entry.held
+        else {
+            return None;
+        };
+        if transport != Transport::Direct
+            || entry.index != self.index
+            || self.loading.is_some()
+            || !self.uploads.is_empty()
+            || self.zoom_upgrade_at.is_some()
+            || !covers_placement(img.region, &pl)
+            || has_room(img.region, &pl, entry.w, entry.h)
+        {
+            return None;
+        }
+        let (w, h) = (entry.w, entry.h);
+        let region = crop_region(&pl, w, h, max_side, max_pixels, CROP_ROOM);
+        // With all of it there, no pan needs any more.
+        let pixels = w as u64 * h as u64;
+        let quick = self.part_took.is_some_and(|(part, took)| {
+            took.as_secs_f64() * pixels as f64 / part as f64 <= QUICK.as_secs_f64()
+        });
+        let whole = (w <= max_side && h <= max_side && pixels <= max_pixels)
+            .then_some((0, 0, w, h))
+            .filter(|_| {
+                pixels <= area(region) * 2 || self.cut_short == 0 && (self.roamed || quick)
+            });
+        // It is there along with what it replaces for a moment.
+        let fits = |r: &(u32, u32, u32, u32)| entry.bytes() + area(*r) * 4 <= self.budget;
+        // Another part just as large for getting near the edge of this one would
+        // add up. It can wait until the view is past the edge.
+        let roomy = area(img.region) as f64 >= pl.src_w * pl.src_h * 1.5;
+        let part = (!roomy).then_some(region);
+        let region = whole.or(part).filter(fits).or(part.filter(fits))?;
+        (self.surroundings != Some(region) && covers_placement(region, &pl)).then_some(region)
     }
 
     /// Checks whether zooming or panning into a lazy screen-fit or oversized
     /// image warrants loading full resolution or a cropped 1:1 region.
     fn maybe_upgrade_zoom(&mut self) {
-        if self.loading.is_some() || self.load_at.is_some() || !self.uploads.is_empty() {
+        if self.loading.is_some() || !self.uploads.is_empty() {
             return;
         }
-        let Some((_, _, max_side, max_pixels)) = self.kitty_limits() else {
-            return;
-        };
-        let Some(pl) = self.view.placement() else {
-            return;
-        };
-        let (orig_w, orig_h, img, full_res, overview) = match &self.picture {
-            Picture::Ready(entry) if entry.index == self.index => match entry.held {
-                Held::Kitty {
-                    img,
-                    complete: true,
-                    full_res,
-                    overview,
-                } => (entry.w, entry.h, img, full_res, overview),
-                _ => return,
-            },
-            _ => return,
-        };
-
-        // If zoomed back out to where the full overview is already sharp,
-        // drop the cropped region and return to the overview.
-        if let Some(ov) = overview {
-            let ov_scale = ov.w as f64 / ov.region.2.max(1) as f64;
-            if self.view.zoom <= ov_scale * 1.1 {
+        let upgrade = self.zoom_upgrade();
+        if matches!(upgrade, Some(ZoomUpgrade::Whole | ZoomUpgrade::Region(_)))
+            && !self.current_is_fresh()
+        {
+            // A part of what the file holds now doesn't go with the rest.
+            return self.start_load_with(false, None, true);
+        }
+        match upgrade {
+            // Zoomed back out to where the full overview is already sharp:
+            // drop the cropped region and return to the overview.
+            Some(ZoomUpgrade::Overview(ov)) => {
                 if let Picture::Ready(entry) = &mut self.picture
                     && let Held::Kitty {
-                        img: cur,
-                        full_res: fr,
-                        overview: ov_slot,
+                        img,
+                        full_res,
+                        overview,
                         ..
                     } = &mut entry.held
                 {
-                    let old_id = cur.id;
-                    *cur = ov;
-                    *ov_slot = None;
-                    *fr = false;
+                    let old_id = img.id;
+                    *img = ov;
+                    *overview = None;
+                    *full_res = false;
+                    // That leaves room for more neighbors.
+                    self.prefetch_done = false;
                     if let Backend::Kitty { stale, last, .. } = &mut self.backend {
                         stale.push(old_id);
                         last.clear();
                     }
                     self.dirty = true;
                 }
-                return;
             }
-            // Still zoomed in: check if current crop covers the visible area.
-            let img_scale = img.w as f64 / img.region.2.max(1) as f64;
-            if covers_placement(img.region, &pl) && (full_res || self.view.zoom <= img_scale * 1.15)
-            {
-                return;
-            }
-        } else if full_res {
-            return;
-        } else {
-            let img_scale = img.w as f64 / img.region.2.max(1) as f64;
-            if self.view.zoom <= img_scale * 1.15 {
-                return;
-            }
+            Some(ZoomUpgrade::Whole) => self.start_load_with(true, None, true),
+            Some(ZoomUpgrade::Region(region)) => self.start_load_with(true, Some(region), true),
+            None => {}
         }
+    }
 
-        let fits_whole = orig_w <= max_side
-            && orig_h <= max_side
-            && (orig_w as u64).saturating_mul(orig_h as u64) <= max_pixels;
-        if fits_whole {
-            self.start_load_with(true, None, true);
-        } else {
-            let region = crop_region(&pl, orig_w, orig_h, max_side, max_pixels);
-            self.start_load_with(true, Some(region), true);
-        }
+    /// Whether the picture on screen is still what its file holds.
+    fn current_is_fresh(&self) -> bool {
+        matches!(&self.picture, Picture::Ready(e) if self.modified(e.index) == e.modified)
     }
 
     /// Drives background prefetching and idle pre-uploads of neighboring images.
     fn step_prefetch(&mut self) {
-        if !self.prefetch_enabled
-            || self.items.len() <= 1
-            || self.loading.is_some()
-            || self.load_at.is_some()
-            || !self.uploads.is_empty()
-        {
+        if !self.prefetch_enabled {
             return;
         }
-        let current_bytes = match &self.picture {
-            Picture::Ready(e) if e.index == self.index && e.complete() => e.bytes(),
-            _ => return,
-        };
-
+        // Panning the picture on screen comes before going on to the next one.
+        if self
+            .ready_prefetch
+            .as_ref()
+            .is_some_and(|ready| ready.purpose == Purpose::Neighbor)
+            && self.more_surroundings().is_some()
+        {
+            self.ready_prefetch = None;
+            self.prefetch_done = false;
+        }
         if self.ready_prefetch.is_some() {
-            if self.last_input.elapsed() < PREFETCH_IDLE {
+            if self.loading.is_some()
+                || self.zoom_upgrade_at.is_some()
+                || !self.uploads.is_empty()
+                || self.last_input.elapsed() < self.prefetch_pause()
+            {
                 return;
             }
-            let ready = self.ready_prefetch.take().unwrap();
-            let modified = self.modified(ready.index);
-            let still_fresh = modified.is_some() && ready.modified == modified;
-            let already_cached = self.cache.iter().any(|e| e.index == ready.index);
-            let incoming = ready.image.w as u64 * ready.image.h as u64 * 4;
-            if still_fresh && !already_cached && current_bytes + incoming <= self.budget {
-                self.queue(
-                    ready.w,
-                    ready.h,
-                    ready.region,
-                    ready.full_res,
-                    ready.image,
-                    UploadTarget::Prefetch {
-                        index: ready.index,
-                        modified: ready.modified,
-                    },
-                );
+            self.send_prefetched();
+            // Unless there was no use for it any more, that's all for now.
+            if !self.uploads.is_empty() {
+                return;
             }
-            return;
         }
-
         if self.prefetching.is_some() {
             return;
         }
-        let Some(target) = self.next_prefetch_candidate(current_bytes) else {
+        if let Some(region) = self.more_surroundings() {
+            self.surroundings = Some(region);
+            if self.current_is_fresh() {
+                return self.prepare(Purpose::Surroundings, self.index, Some(region));
+            }
+        }
+        if !self.prefetch_done {
+            self.prepare_neighbor();
+        }
+    }
+
+    /// How long input has to pause for the prepared image to go.
+    fn prefetch_pause(&self) -> Duration {
+        match &self.ready_prefetch {
+            Some(ready) if ready.purpose == Purpose::Surroundings => {
+                PREFETCH_IDLE * (1 << self.cut_short.min(4))
+            }
+            _ => PREFETCH_IDLE,
+        }
+    }
+
+    /// The memory the selected image takes in the terminal, once the loader has
+    /// done its part and has time for others.
+    fn selected_bytes(&self) -> Option<u64> {
+        if self.loading.is_some() {
+            return self
+                .uploads
+                .iter()
+                .find(|up| matches!(up.target, UploadTarget::Current { preview: false }))
+                .map(|up| up.image.w as u64 * up.image.h as u64 * 4);
+        }
+        match &self.picture {
+            Picture::Ready(e) if e.index == self.index && e.complete() => Some(e.bytes()),
+            _ => None,
+        }
+    }
+
+    /// Queues the prepared image, if the terminal still has a use for it.
+    fn send_prefetched(&mut self) {
+        let (Some(current_bytes), Some(ready)) =
+            (self.selected_bytes(), self.ready_prefetch.take())
+        else {
             return;
         };
+        let modified = self.modified(ready.index);
+        let still_fresh = modified.is_some() && ready.modified == modified;
+        let incoming = ready.image.w as u64 * ready.image.h as u64 * 4;
+        let fits = match ready.purpose {
+            Purpose::Neighbor => {
+                let held = |e: &Entry| e.index == ready.index && e.modified == modified;
+                if !still_fresh
+                    || !self.neighbors().contains(&ready.index)
+                    || self.cache.iter().any(held)
+                {
+                    self.prefetch_done = false;
+                    return;
+                }
+                // If this one doesn't fit, those after it are for later too.
+                let fits = self.neighbor_fits(ready.index, current_bytes + incoming);
+                self.prefetch_done = !fits;
+                fits
+            }
+            Purpose::Surroundings => {
+                if ready.index != self.index
+                    || !self
+                        .view
+                        .placement()
+                        .is_some_and(|pl| covers_placement(ready.region, &pl))
+                {
+                    self.surroundings = None;
+                    return;
+                }
+                still_fresh && current_bytes + incoming <= self.budget
+            }
+        };
+        if fits {
+            self.queue(
+                ready.w,
+                ready.h,
+                ready.region,
+                ready.full_res,
+                ready.image,
+                UploadTarget::Prefetch {
+                    purpose: ready.purpose,
+                    index: ready.index,
+                    modified: ready.modified,
+                },
+            );
+        }
+    }
+
+    /// Whether there is room for neighbor `index` next to the other neighbors,
+    /// if it and the selected image take `bytes`. Without that, one would push
+    /// out another, to be prepared again in turn.
+    fn neighbor_fits(&self, index: usize, bytes: u64) -> bool {
+        let neighbors = self.neighbors();
+        let others = self.cache.iter();
+        let others = others.filter(|e| e.index != index && neighbors.contains(&e.index));
+        others.map(Entry::bytes).sum::<u64>() + bytes <= self.budget
+    }
+
+    /// Asks the loader for the next neighbor the terminal doesn't have.
+    fn prepare_neighbor(&mut self) {
+        let Some(current_bytes) = self.selected_bytes() else {
+            return;
+        };
+        let Some(target) = self.next_prefetch_candidate(current_bytes) else {
+            self.prefetch_done = true;
+            return;
+        };
+        self.prepare(Purpose::Neighbor, target, None);
+    }
+
+    /// Asks the loader to prepare an image, or a part of it, in the background.
+    fn prepare(&mut self, purpose: Purpose, target: usize, region: Option<(u32, u32, u32, u32)>) {
         let modified = self.modified(target);
         let form = match self.kitty_limits() {
             Some((transport, png, max_side, max_pixels)) => {
@@ -2316,8 +2657,8 @@ impl App {
                     max_pixels,
                     preview: None,
                     png,
-                    screen_fit: direct.then(|| self.screen_fit_target()),
-                    region: None,
+                    screen_fit: (direct && region.is_none()).then(|| self.screen_fit_target()),
+                    region,
                 }
             }
             None => Form::Blocks,
@@ -2329,67 +2670,79 @@ impl App {
             form,
         });
         self.prefetching = Some(Prefetching {
+            purpose,
             serial: self.serial,
             index: target,
             modified,
         });
     }
 
-    fn next_prefetch_candidate(&self, current_bytes: u64) -> Option<usize> {
+    /// The images likely to be asked for next: ahead in the movement direction,
+    /// then one behind.
+    fn neighbors(&self) -> Vec<usize> {
         let len = self.items.len();
-        if len <= 1 || current_bytes * 2 > self.budget {
-            return None;
-        }
-        // Check ahead in the movement direction, then one behind.
-        let mut candidates = Vec::with_capacity(PREFETCH_AHEAD + 1);
-        for step in 1..=PREFETCH_AHEAD.min(len - 1) {
-            let idx = if self.last_dir >= 0 {
+        let mut neighbors = Vec::with_capacity(PREFETCH_AHEAD + 1);
+        for step in 1..=PREFETCH_AHEAD.min(len.saturating_sub(1)) {
+            neighbors.push(if self.last_dir >= 0 {
                 (self.index + step) % len
             } else {
                 (self.index + len - step) % len
-            };
-            candidates.push(idx);
+            });
         }
         let behind = if self.last_dir >= 0 {
             self.prev_index()
         } else {
             self.next_index()
         };
-        if !candidates.contains(&behind) && behind != self.index {
-            candidates.push(behind);
+        if !neighbors.contains(&behind) && behind != self.index {
+            neighbors.push(behind);
         }
-        candidates.into_iter().find(|&idx| {
-            idx != self.index
-                && !self.prefetch_failed.contains(&idx)
+        neighbors
+    }
+
+    fn next_prefetch_candidate(&self, current_bytes: u64) -> Option<usize> {
+        let on_its_way = |idx: usize| {
+            self.uploads
+                .iter()
+                .any(|up| matches!(up.target, UploadTarget::Prefetch { index, .. } if index == idx))
+        };
+        let next = self.neighbors().into_iter().find(|&idx| {
+            !self.prefetch_failed.contains(&idx)
+                && !on_its_way(idx)
                 && !self.cache.iter().any(|e| {
                     e.index == idx && self.modified(idx).is_some_and(|m| e.modified == Some(m))
                 })
-        })
+        })?;
+        // It is likely as large as this one.
+        self.neighbor_fits(next, current_bytes * 2).then_some(next)
     }
 
     /// Requests the next uncached visible grid row from the background loader.
     fn step_grid_load(&mut self) {
+        // One row can be composited while another is on its way.
         if self.view_mode != ViewMode::Grid
             || self.grid_loading.is_some()
-            || !self.uploads.is_empty()
+            || self.uploads.len() > 1
             || self.items.is_empty()
         {
             return;
         }
         let start = self.grid_scroll;
         let end = (start + self.grid_layout.visible_rows).min(self.grid_layout.total_rows);
-        let Some(row) = (start..end).find(|&r| !self.grid_rows.iter().any(|e| e.row == r)) else {
-            return;
+        let mut missing = (start..end).filter(|&row| {
+            !self.grid_rows.iter().any(|e| e.row == row)
+                && !self
+                    .uploads
+                    .iter()
+                    .any(|up| matches!(up.target, UploadTarget::GridRow { row: r } if r == row))
+        });
+        let Some(row) = missing.next() else {
+            return self.prepare_tiles_nearby();
         };
-        let cols = self.grid_layout.cols.max(1);
-        let first = row * cols;
-        let last = (first + cols).min(self.items.len());
-        let paths: Vec<PathBuf> = self.items[first..last]
-            .iter()
-            .map(|it| it.path.clone())
-            .collect();
+        let paths = self.row_paths(row);
         let mtimes = paths.iter().map(|path| modified(path)).collect();
         self.grid_asked.insert(row, mtimes);
+        let next = missing.flat_map(|row| self.row_paths(row)).collect();
         let (transport, png, blocks) = match self.backend {
             Backend::Kitty { transport, png, .. } => (transport, png, false),
             Backend::Blocks { .. } => (Transport::Direct, false, true),
@@ -2399,12 +2752,52 @@ impl App {
             serial: self.serial,
             row,
             paths,
+            next,
             spec: self.grid_layout.row_spec(),
             transport,
             png,
             blocks,
         });
+        self.prefetching = None;
+        self.grid_ahead = None;
         self.grid_loading = Some((self.serial, row));
+    }
+
+    fn row_paths(&self, row: usize) -> Vec<PathBuf> {
+        let cols = self.grid_layout.cols.max(1);
+        let first = (row * cols).min(self.items.len());
+        let last = (first + cols).min(self.items.len());
+        self.items[first..last]
+            .iter()
+            .map(|it| it.path.clone())
+            .collect()
+    }
+
+    /// With the visible rows done, has the thumbnails of a page below and the
+    /// row above decoded, so that scrolling only has to composite them.
+    fn prepare_tiles_nearby(&mut self) {
+        let around = (self.grid_scroll, self.grid_layout, self.items.len());
+        if !self.prefetch_enabled || self.grid_ahead == Some(around) {
+            return;
+        }
+        self.grid_ahead = Some(around);
+        let end = self.grid_scroll + self.grid_layout.visible_rows;
+        let below = end..(end + self.grid_layout.visible_rows).min(self.grid_layout.total_rows);
+        let above = self.grid_scroll.checked_sub(1);
+        let paths: Vec<PathBuf> = below
+            .chain(above)
+            .flat_map(|row| self.row_paths(row))
+            .collect();
+        if !paths.is_empty() {
+            self.serial += 1;
+            // It takes the place of any image being prepared.
+            self.prefetching = None;
+            self.loader.prefetch_tiles(TilesRequest {
+                serial: self.serial,
+                paths,
+                spec: self.grid_layout.row_spec(),
+            });
+        }
     }
 
     fn cancel_grid_load(&mut self) -> io::Result<()> {
@@ -2453,6 +2846,8 @@ impl App {
     fn refresh_grid(&mut self, same: usize) -> io::Result<()> {
         let layout = GridLayout::compute(self.image_grid(), self.items.len());
         let old = std::mem::replace(&mut self.grid_layout, layout);
+        // Other thumbnails may be near by now.
+        self.grid_ahead = None;
         let scroll = layout.ensure_visible(self.index, self.grid_scroll);
         let reshaped = layout
             != GridLayout {
@@ -2469,7 +2864,7 @@ impl App {
         // A strip on its way is for a row by number.
         let still_right = |row: usize| spec == old.row_spec() && (row + 1) * cols <= same;
         let loading = self.grid_loading.map(|(_, row)| row);
-        let uploading = self.uploads.front().and_then(|up| match up.target {
+        let uploading = self.uploads.iter().filter_map(|up| match up.target {
             UploadTarget::GridRow { row } => Some(row),
             _ => None,
         });
@@ -2570,7 +2965,8 @@ impl App {
     /// Stops loading: the loader drops its work, and an upload under way ends
     /// where it is.
     fn cancel_load(&mut self) -> io::Result<()> {
-        self.load_at = None;
+        self.hold_until = None;
+        self.held.clear();
         if self.loading.take().is_some() {
             self.loader.abandon();
         }
@@ -2608,39 +3004,10 @@ impl App {
                 continue;
             }
             if self.loading.as_ref().is_some_and(|l| l.serial == serial) {
-                match reply {
-                    Reply::Preview { w, h, image, .. } => {
-                        if self.loading.as_ref().is_some_and(|l| !l.previewed) {
-                            self.queue(
-                                w,
-                                h,
-                                (0, 0, w, h),
-                                false,
-                                image,
-                                UploadTarget::Current { preview: true },
-                            );
-                        }
-                    }
-                    Reply::Image {
-                        w,
-                        h,
-                        region,
-                        full_res,
-                        image,
-                        ..
-                    } => self.queue(
-                        w,
-                        h,
-                        region,
-                        full_res,
-                        image,
-                        UploadTarget::Current { preview: false },
-                    ),
-                    Reply::Blocks { w, h, pyramid, .. } => {
-                        self.arrived(w, h, Held::Blocks(pyramid))
-                    }
-                    Reply::Failed { error, .. } => self.failed(error),
-                    Reply::GridRow { .. } | Reply::GridRowBlocks { .. } => {}
+                if self.hold_until.is_some() {
+                    self.held.push(reply);
+                } else {
+                    self.take_loaded(reply);
                 }
                 continue;
             }
@@ -2660,6 +3027,7 @@ impl App {
                         ..
                     } => {
                         self.ready_prefetch = Some(ReadyPrefetch {
+                            purpose: pf.purpose,
                             index: pf.index,
                             modified: pf.modified,
                             w,
@@ -2677,15 +3045,55 @@ impl App {
                             h,
                             held: Held::Blocks(pyramid),
                         };
-                        self.cache_prefetched(entry);
+                        let bytes = self.selected_bytes().unwrap_or(0) + entry.bytes();
+                        if self.neighbor_fits(entry.index, bytes) {
+                            self.cache_prefetched(entry);
+                        } else {
+                            self.prefetch_done = true;
+                        }
                     }
-                    Reply::Failed { .. } => {
+                    Reply::Failed { .. } if pf.purpose == Purpose::Neighbor => {
                         self.prefetch_failed.insert(pf.index);
                     }
-                    Reply::Preview { .. } | Reply::GridRow { .. } | Reply::GridRowBlocks { .. } => {
-                    }
+                    _ => {}
                 }
             }
+        }
+    }
+
+    /// Takes what the loader has prepared of the selected image.
+    fn take_loaded(&mut self, reply: Reply) {
+        match reply {
+            Reply::Preview { w, h, image, .. } => {
+                if self.loading.as_ref().is_some_and(|l| !l.previewed) {
+                    self.queue(
+                        w,
+                        h,
+                        (0, 0, w, h),
+                        false,
+                        image,
+                        UploadTarget::Current { preview: true },
+                    );
+                }
+            }
+            Reply::Image {
+                w,
+                h,
+                region,
+                full_res,
+                image,
+                ..
+            } => self.queue(
+                w,
+                h,
+                region,
+                full_res,
+                image,
+                UploadTarget::Current { preview: false },
+            ),
+            Reply::Blocks { w, h, pyramid, .. } => self.arrived(w, h, Held::Blocks(pyramid)),
+            Reply::Failed { error, .. } => self.failed(error),
+            Reply::GridRow { .. } | Reply::GridRowBlocks { .. } => {}
         }
     }
 
@@ -2715,6 +3123,14 @@ impl App {
     /// Sends the next piece of the image being uploaded. Returns whether more
     /// is waiting to go.
     fn send_some(&mut self) -> io::Result<bool> {
+        // A row scrolled past before its turn came can wait until it is back.
+        while let Some(up) = self.uploads.front()
+            && let UploadTarget::GridRow { row } = up.target
+            && up.started.is_none()
+            && !(self.grid_scroll..self.grid_scroll + self.grid_layout.visible_rows).contains(&row)
+        {
+            self.uploads.pop_front();
+        }
         let Some(mut up) = self.uploads.pop_front() else {
             return Ok(false);
         };
@@ -2756,7 +3172,7 @@ impl App {
     /// file couldn't be written.
     fn send_file(&mut self, up: &Upload) -> io::Result<bool> {
         let path = kitty::temp_path(&self.temp_dir, up.id);
-        if let Err(e) = std::fs::write(&path, &up.image.data) {
+        if let Err(e) = std::fs::write(&path, &*up.image.data) {
             self.log(format_args!("temp file failed, sending directly: {e}"));
             return Ok(false);
         }
@@ -2795,8 +3211,25 @@ impl App {
             h,
             region: up.region,
         };
+        let of_current = !matches!(
+            up.target,
+            UploadTarget::GridRow { .. }
+                | UploadTarget::Prefetch {
+                    purpose: Purpose::Neighbor,
+                    ..
+                }
+        );
+        if of_current && up.region != (0, 0, up.w, up.h) {
+            let pixels = w as u64 * h as u64;
+            self.part_took = Some((pixels, took));
+            self.parts_sent += pixels;
+        }
         match up.target {
-            UploadTarget::Prefetch { index, modified } => {
+            UploadTarget::Prefetch {
+                purpose,
+                index,
+                modified,
+            } => {
                 let entry = Entry {
                     index,
                     modified,
@@ -2809,7 +3242,18 @@ impl App {
                         overview: None,
                     },
                 };
-                self.cache_prefetched(entry);
+                match purpose {
+                    Purpose::Neighbor => self.cache_prefetched(entry),
+                    Purpose::Surroundings if index == self.index => {
+                        if up.region == (0, 0, up.w, up.h) {
+                            self.loader.forget_decoded();
+                        }
+                        self.roamed = true;
+                        self.cut_short = self.cut_short.min(1);
+                        self.show(entry);
+                    }
+                    Purpose::Surroundings => self.discard(entry),
+                }
             }
             UploadTarget::GridRow { row } => {
                 self.cache_grid_row(row, GridRowHeld::Kitty(img));
@@ -2874,11 +3318,23 @@ impl App {
                 "loaded {} in {took:?}",
                 self.items[index].path.display()
             ));
+            // With all of it there, zooming in won't need its pixels again.
+            let whole = match entry.held {
+                Held::Kitty { img, full_res, .. } => {
+                    full_res && img.region == (0, 0, entry.w, entry.h)
+                }
+                Held::Blocks(_) => true,
+            };
+            if whole {
+                self.loader.forget_decoded();
+            }
         } else {
             loading.previewed = true;
             self.message = Some("loading full size…".into());
         }
         self.show(entry);
+        // It may have moved out of what was asked for meanwhile.
+        self.check_sharpness();
     }
 
     /// The selected image couldn't be opened.
@@ -2964,7 +3420,11 @@ impl App {
                 }
             }
         } else {
-            self.retire(old);
+            match old {
+                // This is a better or newer version of it.
+                Picture::Ready(old) if same_image => self.discard(old),
+                old => self.retire(old),
+            }
         }
         self.picture = Picture::Ready(entry);
         if let Backend::Kitty { last, .. } = &mut self.backend {
@@ -3009,6 +3469,7 @@ impl App {
     }
 
     fn discard(&mut self, entry: Entry) {
+        self.prefetch_done = false;
         if let (Backend::Kitty { stale, .. }, Held::Kitty { img, overview, .. }) =
             (&mut self.backend, entry.held)
         {
@@ -3051,7 +3512,11 @@ impl App {
                 }
             }
             let entry = if !self.cache.is_empty() {
-                self.cache.remove(0)
+                // Those likely to be asked for next go last.
+                let near = self.neighbors();
+                let far = |e: &Entry| !near.contains(&e.index);
+                self.cache
+                    .remove(self.cache.iter().position(far).unwrap_or(0))
             } else if passing && incoming > 0 {
                 let Picture::Ready(entry) = std::mem::replace(&mut self.picture, Picture::Empty)
                 else {
@@ -3669,20 +4134,38 @@ fn covers_placement(region: (u32, u32, u32, u32), pl: &Placement) -> bool {
         && pl.src_y + pl.src_h <= ry + rh + 0.5
 }
 
-/// Computes a padded `(x, y, w, h)` crop around `pl` so zooming into an
-/// oversized or tall screenshot gets sharp 1:1 pixels while small pans stay
-/// within the uploaded tile.
+fn area(region: (u32, u32, u32, u32)) -> u64 {
+    region.2 as u64 * region.3 as u64
+}
+
+/// Whether the window can move by a quarter of its size in every direction
+/// without leaving `region`, or as far as the image goes.
+fn has_room(region: (u32, u32, u32, u32), pl: &Placement, img_w: u32, img_h: u32) -> bool {
+    let room = |start: u32, len: u32, src: f64, src_len: f64, end: u32| {
+        let (first, last) = (start as f64, start as f64 + len as f64);
+        let step = src_len / 4.0;
+        (start == 0 || src - first >= step) && (last >= end as f64 || last - src - src_len >= step)
+    };
+    room(region.0, region.2, pl.src_x, pl.src_w, img_w)
+        && room(region.1, region.3, pl.src_y, pl.src_h, img_h)
+}
+
+/// Computes an `(x, y, w, h)` crop around `pl`, `room` times its size, so zooming
+/// into an oversized or tall screenshot gets sharp 1:1 pixels while small pans
+/// stay within the uploaded tile.
 fn crop_region(
     pl: &Placement,
     orig_w: u32,
     orig_h: u32,
     max_side: u32,
     max_pixels: u64,
+    room: f64,
 ) -> (u32, u32, u32, u32) {
     let cx = pl.src_x + pl.src_w / 2.0;
     let cy = pl.src_y + pl.src_h / 2.0;
-    let mut w = (pl.src_w * 2.0).ceil().clamp(1.0, orig_w as f64);
-    let mut h = (pl.src_h * 2.0).ceil().clamp(1.0, orig_h as f64);
+    // Centering rounds to whole pixels, which mustn't leave an edge out.
+    let mut w = ((pl.src_w * room).ceil() + 2.0).clamp(1.0, orig_w as f64);
+    let mut h = ((pl.src_h * room).ceil() + 2.0).clamp(1.0, orig_h as f64);
     let limit_side = max_side.max(1) as f64;
     if w > limit_side {
         w = limit_side;
@@ -3695,11 +4178,11 @@ fn crop_region(
         let s = (max_pixels as f64 / area).sqrt();
         w = (w * s)
             .floor()
-            .max(pl.src_w.ceil().min(limit_side))
+            .max((pl.src_w.ceil() + 2.0).min(limit_side))
             .max(1.0);
         h = (h * s)
             .floor()
-            .max(pl.src_h.ceil().min(limit_side))
+            .max((pl.src_h.ceil() + 2.0).min(limit_side))
             .max(1.0);
     }
     let rw = (w as u32).clamp(1, orig_w.max(1));
@@ -3809,11 +4292,27 @@ mod tests {
             src_w: 1200.0,
             src_h: 780.0,
         };
-        let r = crop_region(&pl, 1200, 10000, 4096, 16_000_000);
+        let r = crop_region(&pl, 1200, 10000, 4096, 16_000_000, CROP_ROOM);
         assert!(covers_placement(r, &pl));
         assert_eq!(r.0, 0);
         assert_eq!(r.2, 1200);
         assert!(r.3 <= 4096);
         assert!(r.1 + r.3 <= 10000);
+        assert!(has_room(r, &pl, 1200, 10000));
+
+        // Without room, it still covers every last pixel, wherever it is.
+        for i in 0..200 {
+            let pl = Placement {
+                src_x: i as f64 * 1.37,
+                src_y: i as f64 * 47.03,
+                src_w: 640.0 + i as f64 * 0.51,
+                src_h: 333.3 + i as f64 * 0.13,
+                ..pl
+            };
+            let r = crop_region(&pl, 1200, 10000, 4096, 16_000_000, 1.0);
+            assert!(covers_placement(r, &pl), "{r:?} for {pl:?}");
+            assert!(area(r) < 800 * 400);
+            assert!(!has_room(r, &pl, 1200, 10000));
+        }
     }
 }

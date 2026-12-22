@@ -89,6 +89,11 @@ pub fn is_image(path: &Path) -> bool {
         .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+pub fn is_png(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
 /// Splits a list of paths read from a pipe: one per line, or NUL-separated
 /// when it contains a NUL, as `find -print0` and `fd -0` write it.
 /// On newline-delimited input, `path\tcaption` attaches a caption unless the
@@ -361,6 +366,25 @@ fn natural_key(mut name: &[u8]) -> Vec<u8> {
         name = rest;
     }
     key
+}
+
+/// A file as it was when its image was decoded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Source {
+    pub path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Source {
+    pub fn of(path: &Path) -> Source {
+        let meta = std::fs::metadata(path).ok();
+        Source {
+            path: path.to_path_buf(),
+            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            len: meta.map_or(0, |m| m.len()),
+        }
+    }
 }
 
 /// A file that stops being readable once nobody wants what is in it.

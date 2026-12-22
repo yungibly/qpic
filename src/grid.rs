@@ -4,12 +4,16 @@
 //! leaves a dedicated terminal text row underneath for crisp captions and
 //! selection highlighting, so moving the cursor never re-uploads any image.
 
+use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 
 use image::{DynamicImage, Rgb, RgbImage};
 
-use crate::files;
+use crate::files::{self, Source};
+use crate::loader::{GridRowRequest, JOIN_CHECK};
 use crate::pixels;
 use crate::view::Grid;
 
@@ -25,6 +29,10 @@ const FAILED: Rgb<u8> = Rgb([72, 32, 36]);
 /// Maximum pixel dimensions of one composited row strip so uploads stay tiny.
 const MAX_STRIP_W: u32 = 2400;
 const MAX_STRIP_H: u32 = 800;
+/// How much memory thumbnails may take: more than a hundred large ones.
+const TILES_BYTES: usize = 64 << 20;
+/// The most images to decode at once.
+const MAX_WORKERS: usize = 6;
 
 /// Grid geometry fitted into the image area of the terminal.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,71 +177,231 @@ impl Layout {
     }
 }
 
-/// Decodes and composites up to `spec.grid_cols` images into one row strip.
-/// Returns `None` if `wanted` turned false before completion.
-pub fn compose_row(
-    paths: &[PathBuf],
-    spec: RowSpec,
-    wanted: &(dyn Fn() -> bool + Sync),
-) -> Option<RgbImage> {
-    if !wanted() {
-        return None;
-    }
-    let cols = spec.grid_cols.max(1) as u32;
-    let slot_w = (spec.strip_w / cols).max(1);
-    let slot_h = spec.strip_h.max(1);
-    let pad_x = (slot_w / 24).clamp(2, 10);
-    let pad_y = (slot_h / 20).clamp(2, 8);
-    let card_w = slot_w.saturating_sub(pad_x * 2).max(1);
-    let card_h = slot_h.saturating_sub(pad_y * 2).max(1);
-    let inner_w = card_w.saturating_sub(4).max(1);
-    let inner_h = card_h.saturating_sub(4).max(1);
-
-    // Decode and resize the row's tiles concurrently so multi-image rows fill fast.
-    let thumbs: Vec<Option<RgbImage>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = paths
-            .iter()
-            .take(spec.grid_cols)
-            .map(|path| {
-                let path = path.as_path();
-                std::thread::Builder::new()
-                    .name(crate::loader::THREAD.into())
-                    .spawn_scoped(scope, move || {
-                        let res = panic::catch_unwind(AssertUnwindSafe(|| {
-                            let img = files::load(path, wanted).ok()?;
-                            if !wanted() {
-                                return None;
-                            }
-                            let thumb = pixels::resize(&img, inner_w, inner_h);
-                            Some(composite_over_card(thumb))
-                        }));
-                        res.ok().flatten()
-                    })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.ok().and_then(|j| j.join().ok()).flatten())
-            .collect()
-    });
-
-    if !wanted() {
-        return None;
+impl RowSpec {
+    fn slot_w(&self) -> u32 {
+        (self.strip_w / self.grid_cols.max(1) as u32).max(1)
     }
 
-    let mut strip = RgbImage::from_pixel(spec.strip_w, spec.strip_h, BG);
-    for (col, thumb) in thumbs.iter().enumerate() {
-        let x0 = col as u32 * slot_w + pad_x;
-        let y0 = pad_y;
-        let fill = if thumb.is_some() { CARD } else { FAILED };
-        fill_rect(&mut strip, x0, y0, card_w, card_h, fill, BORDER);
-        if let Some(t) = thumb {
-            let ox = x0 + (card_w.saturating_sub(t.width())) / 2;
-            let oy = y0 + (card_h.saturating_sub(t.height())) / 2;
-            blit(&mut strip, t, ox, oy);
+    /// The padding around a tile's card, and the card's size.
+    fn card(&self) -> (u32, u32, u32, u32) {
+        let (slot_w, slot_h) = (self.slot_w(), self.strip_h.max(1));
+        let pad_x = (slot_w / 24).clamp(2, 10);
+        let pad_y = (slot_h / 20).clamp(2, 8);
+        let card_w = slot_w.saturating_sub(pad_x * 2).max(1);
+        let card_h = slot_h.saturating_sub(pad_y * 2).max(1);
+        (pad_x, pad_y, card_w, card_h)
+    }
+
+    /// The largest a thumbnail can be inside its card.
+    fn thumb(&self) -> (u32, u32) {
+        let (_, _, card_w, card_h) = self.card();
+        (
+            card_w.saturating_sub(4).max(1),
+            card_h.saturating_sub(4).max(1),
+        )
+    }
+}
+
+/// Thumbnails by the file they are of and the size they had to fit, so that a
+/// row is only ever composited anew, not decoded, when it scrolls back into
+/// view, one image joins it, or the order changes.
+#[derive(Default)]
+pub struct Tiles {
+    held: Mutex<TilesHeld>,
+    /// Signalled when a thread finishes or gives up on a tile.
+    changed: Condvar,
+}
+
+/// A thumbnail's file and the size it has to fit in.
+type TileKey = (Source, u32, u32);
+
+#[derive(Default)]
+struct TilesHeld {
+    /// Those being decoded, for others to wait for instead of doing the same.
+    busy: HashSet<TileKey>,
+    /// Each with the time it was last used, as counted by `clock`.
+    tiles: HashMap<TileKey, (u64, Arc<RgbImage>)>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl TilesHeld {
+    fn get(&mut self, key: &TileKey) -> Option<Arc<RgbImage>> {
+        self.clock += 1;
+        let (used, tile) = self.tiles.get_mut(key)?;
+        *used = self.clock;
+        Some(tile.clone())
+    }
+}
+
+impl Tiles {
+    fn held(&self) -> MutexGuard<'_, TilesHeld> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Frees them all.
+    pub fn clear(&self) {
+        let mut held = self.held();
+        held.tiles.clear();
+        held.bytes = 0;
+    }
+
+    fn put(&self, key: TileKey, tile: Arc<RgbImage>) {
+        let mut held = self.held();
+        held.clock += 1;
+        let now = held.clock;
+        held.bytes += tile.as_raw().len();
+        if let Some((_, old)) = held.tiles.insert(key, (now, tile)) {
+            held.bytes -= old.as_raw().len();
+        }
+        while held.bytes > TILES_BYTES {
+            let oldest = held.tiles.iter().min_by_key(|(_, (used, _))| *used);
+            let Some(key) = oldest.map(|(key, _)| key.clone()) else {
+                break;
+            };
+            if let Some((_, old)) = held.tiles.remove(&key) {
+                held.bytes -= old.as_raw().len();
+            }
         }
     }
-    Some(strip)
+
+    /// The thumbnail of `path` that fits `spec`'s tiles, decoded if need be.
+    /// `None` if it can't be opened, or isn't wanted any more.
+    fn load(
+        &self,
+        path: &Path,
+        spec: RowSpec,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Arc<RgbImage>> {
+        let (w, h) = spec.thumb();
+        let key = (Source::of(path), w, h);
+        let mut held = self.held();
+        loop {
+            if let Some(tile) = held.get(&key) {
+                return Some(tile);
+            }
+            if held.busy.insert(key.clone()) {
+                break;
+            }
+            if !wanted() {
+                return None;
+            }
+            // Another thread is at it.
+            held = match self.changed.wait_timeout(held, JOIN_CHECK) {
+                Ok((held, _)) => held,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        drop(held);
+
+        // A decoder that panics on a strange file costs only its tile.
+        let tile = panic::catch_unwind(AssertUnwindSafe(|| {
+            let img = files::load(path, wanted).ok()?;
+            if !wanted() {
+                return None;
+            }
+            Some(composite_over_card(pixels::resize(&img, w, h)))
+        }));
+        let tile = tile.ok().flatten().map(Arc::new);
+        if let Some(tile) = &tile {
+            self.put(key.clone(), tile.clone());
+        }
+        self.held().busy.remove(&key);
+        self.changed.notify_all();
+        tile
+    }
+
+    /// Has the thumbnails of `paths` decoded.
+    pub fn prepare(&self, paths: &[PathBuf], spec: RowSpec, ahead: Ahead) {
+        let at = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            // Half the cores: whatever is asked for meanwhile goes first.
+            for _ in 0..workers(paths.len()).div_ceil(2) {
+                let _ = std::thread::Builder::new()
+                    .name(crate::loader::THREAD.into())
+                    .spawn_scoped(scope, || {
+                        while (ahead.start)()
+                            && let Some(path) = paths.get(at.fetch_add(1, Ordering::Relaxed))
+                        {
+                            self.load(path, spec, ahead.finish);
+                        }
+                    });
+            }
+        });
+    }
+}
+
+/// Until when to go on with thumbnails nobody has asked for yet.
+#[derive(Clone, Copy)]
+pub struct Ahead<'a> {
+    /// Whether to start on another.
+    pub start: &'a (dyn Fn() -> bool + Sync),
+    /// Whether to finish one that was started.
+    pub finish: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// How many threads to decode `tiles` images on. Each may hold a large image.
+fn workers(tiles: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    tiles.min(cores.clamp(1, MAX_WORKERS))
+}
+
+/// Decodes and composites up to `spec.grid_cols` images into one row strip, and
+/// hands it to `done` unless `wanted` turned false first. Threads with none of
+/// the row's images left to do go `ahead` with those of the next rows.
+pub fn compose_row(
+    req: &GridRowRequest,
+    tiles: &Tiles,
+    wanted: &(dyn Fn() -> bool + Sync),
+    ahead: Ahead,
+    done: impl FnOnce(RgbImage),
+) {
+    let spec = req.spec;
+    let row = &req.paths[..req.paths.len().min(spec.grid_cols)];
+    let at = AtomicUsize::new(0);
+    let (sender, thumbs) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers(row.len() + req.next.len()).max(1) {
+            let sender = sender.clone();
+            let at = &at;
+            let spawned = std::thread::Builder::new()
+                .name(crate::loader::THREAD.into())
+                .spawn_scoped(scope, move || {
+                    while wanted() {
+                        let i = at.fetch_add(1, Ordering::Relaxed);
+                        if let Some(path) = row.get(i) {
+                            let _ = sender.send((i, tiles.load(path, spec, wanted)));
+                        } else if let Some(path) = req.next.get(i - row.len())
+                            && (ahead.start)()
+                        {
+                            tiles.load(path, spec, ahead.finish);
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                break;
+            }
+        }
+        drop(sender);
+
+        let mut strip = RgbImage::from_pixel(spec.strip_w, spec.strip_h, BG);
+        let (pad_x, pad_y, card_w, card_h) = spec.card();
+        for (col, thumb) in thumbs.iter().take(row.len()) {
+            let x0 = col as u32 * spec.slot_w() + pad_x;
+            let fill = if thumb.is_some() { CARD } else { FAILED };
+            fill_rect(&mut strip, x0, pad_y, card_w, card_h, fill, BORDER);
+            if let Some(t) = thumb {
+                let ox = x0 + (card_w.saturating_sub(t.width())) / 2;
+                let oy = pad_y + (card_h.saturating_sub(t.height())) / 2;
+                blit(&mut strip, &t, ox, oy);
+            }
+        }
+        if wanted() {
+            done(strip);
+        }
+    });
 }
 
 /// Blends an image (including any transparency) onto the tile card color.
@@ -287,6 +455,7 @@ fn blit(dst: &mut RgbImage, src: &RgbImage, ox: u32, oy: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kitty::Transport;
 
     const AREA: Grid = Grid {
         cols: 120,
@@ -375,6 +544,22 @@ mod tests {
     }
 
     #[test]
+    fn thumbnails_least_recently_used_go_first() {
+        let tiles = Tiles::default();
+        let key = |n: u32| (Source::of(Path::new("none")), n, n);
+        // Each takes a quarter of the room there is.
+        let tile = || Arc::new(RgbImage::new(TILES_BYTES as u32 / 4 / 3 / 1024, 1024));
+        for n in 0..4 {
+            tiles.put(key(n), tile());
+        }
+        assert!(tiles.held().get(&key(0)).is_some());
+        tiles.put(key(4), tile());
+        assert!(tiles.held().get(&key(0)).is_some());
+        assert!(tiles.held().get(&key(1)).is_none());
+        assert!(tiles.held().bytes <= TILES_BYTES);
+    }
+
+    #[test]
     fn compose_row_blits_images_and_marks_broken_files() {
         let dir = std::env::temp_dir().join(format!("qpic-grid-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -387,7 +572,28 @@ mod tests {
 
         let l = Layout::compute(AREA, 2);
         let spec = l.row_spec();
-        let strip = compose_row(&[good, bad], spec, &|| true).unwrap();
+        let req = GridRowRequest {
+            serial: 1,
+            row: 0,
+            paths: vec![good.clone(), bad],
+            next: Vec::new(),
+            spec,
+            transport: Transport::Direct,
+            png: false,
+            blocks: false,
+        };
+        let tiles = Tiles::default();
+        let compose = |wanted: bool| {
+            let mut strip = None;
+            let ahead = Ahead {
+                start: &|| true,
+                finish: &|| true,
+            };
+            compose_row(&req, &tiles, &|| wanted, ahead, |s| strip = Some(s));
+            strip
+        };
+        assert!(compose(false).is_none());
+        let strip = compose(true).unwrap();
         assert_eq!(strip.dimensions(), (spec.strip_w, spec.strip_h));
         // Center of slot 0 should be close to red; center of slot 1 is the FAILED tint.
         let slot_w = spec.strip_w / spec.grid_cols as u32;
@@ -395,6 +601,16 @@ mod tests {
         let p1 = *strip.get_pixel(slot_w + slot_w / 2, spec.strip_h / 2);
         assert!(p0.0[0] > 150 && p0.0[1] < 100, "unexpected slot 0: {p0:?}");
         assert_eq!(p1, FAILED);
+
+        // The thumbnail is used again, but not for a file that changed since.
+        assert_eq!(tiles.held().tiles.len(), 1);
+        assert_eq!(compose(true).unwrap(), strip);
+        assert_eq!(tiles.held().tiles.len(), 1);
+        RgbImage::from_pixel(41, 30, Rgb([50, 200, 50]))
+            .save(&good)
+            .unwrap();
+        let changed = compose(true).unwrap();
+        assert!(changed.get_pixel(slot_w / 2, spec.strip_h / 2).0[1] > 150);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
