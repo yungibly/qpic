@@ -175,14 +175,17 @@ fn plain_images(dir: &Path, count: u32) {
 /// Writes an image of noise, which doesn't compress: 1300 × 1000 pixels come
 /// to about five megabytes on their way to the terminal.
 fn noise_image(path: &Path) {
+    noise(1300, 1000).save(path).unwrap();
+}
+
+fn noise(w: u32, h: u32) -> image::RgbImage {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let img = image::RgbImage::from_fn(1300, 1000, |_, _| {
+    image::RgbImage::from_fn(w, h, |_, _| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         image::Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8])
-    });
-    img.save(path).unwrap();
+    })
 }
 
 impl Terminal {
@@ -196,6 +199,11 @@ impl Terminal {
     /// As `start`, with images sent by `transport`: "direct" or "file".
     fn start_with(dir: PathBuf, args: &[&str], stdin: Option<&[u8]>, transport: &str) -> Terminal {
         Terminal::start_configured(dir, args, stdin, transport, false, false)
+    }
+
+    /// As `start_with`, with prefetching on.
+    fn start_with_prefetch(dir: PathBuf, args: &[&str], transport: &str) -> Terminal {
+        Terminal::start_configured(dir, args, None, transport, true, false)
     }
 
     /// Starts qpic with explicit control over prefetching and whether the
@@ -708,8 +716,10 @@ fn a_picture_makes_way_early_when_the_terminal_is_short_of_room() {
         let sent = uploads(&seen).len();
         let id = shown_id(&seen);
         term.press(format!("\x1b_Gi={id};ENOMEM:full\x1b\\").as_bytes());
+        // The status bar may not have got to say that it is loading, so what
+        // counts is that the new one is on screen.
         term.wait_for("the image sent again", |seen| {
-            uploads(seen).len() == sent + 1
+            uploads(seen).len() == sent + 1 && shown_id(seen) != id
         });
         term.wait_for_image(name);
     };
@@ -906,6 +916,297 @@ fn oversized_tall_screenshot_loads_cropped_region_on_zoom() {
         uploads(seen).iter().any(|&(w, _)| w == 1200)
     });
     term.wait_for_image("tall.png");
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn zooming_sends_what_is_visible_first_and_room_to_pan_once_idle() {
+    let dir = folder("zoom-visible");
+    let img = image::RgbImage::from_pixel(1200, 5000, image::Rgb([60, 140, 80]));
+    img.save(dir.join("tall.png")).unwrap();
+    let mut term = Terminal::start_configured(
+        dir,
+        &["--mode", "kitty", "tall.png"],
+        None,
+        "direct",
+        true,
+        false,
+    );
+    term.wait_for_image("tall.png");
+    term.press(b"1");
+    // The window is 1200 × 780 pixels. Those are there first with a little to
+    // spare, and then a larger part, all without another key.
+    term.wait_for("the visible part, then more of it", |seen| {
+        let crops: Vec<u32> = uploads(seen)
+            .iter()
+            .filter(|&&(w, _)| w == 1200)
+            .map(|&(_, h)| h)
+            .collect();
+        crops.len() == 2 && (800..900).contains(&crops[0]) && crops[1] > 1500
+    });
+    // The larger part takes the place of the first one.
+    term.wait_for("the larger part on screen", |seen| {
+        shown_id(seen) == last_upload_id(seen)
+    });
+    term.wait_for_image("tall.png");
+
+    // There is room to pan now, so that sends nothing.
+    let before = uploads(&term.seen()).len();
+    let shown = shown_id(&term.seen());
+    let placed = count(&term.seen(), b"\x1b_Ga=p,");
+    term.press(b"\x1b[B");
+    term.wait_for("the picture moved", |seen| {
+        count(seen, b"\x1b_Ga=p,") > placed
+    });
+    assert_eq!(shown_id(&term.seen()), shown);
+    assert_eq!(uploads(&term.seen()).len(), before);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+/// Writes an image that is large enough to be shown at a lower resolution at
+/// first, with enough noise in the middle for sending that to take a moment.
+fn wide_image(path: &Path) {
+    let mut img = image::RgbImage::from_pixel(3600, 2600, image::Rgb([60, 140, 80]));
+    image::imageops::replace(&mut img, &noise(400, 400), 1600, 1100);
+    img.save(path).unwrap();
+}
+
+#[test]
+fn looking_around_a_zoomed_image_costs_little_more_than_sending_it_once() {
+    let dir = folder("zoom-around");
+    wide_image(&dir.join("wide.bmp"));
+    let args = ["--mode", "kitty", "wide.bmp"];
+    let mut term = Terminal::start_with_prefetch(dir, &args, "direct");
+    term.wait_for_image("wide.bmp");
+    let zoomed = uploads(&term.seen()).len();
+    term.press(b"1");
+    term.wait_for("the visible part", |seen| uploads(seen).len() > zoomed);
+
+    // Moving on every time something new arrives, or after a moment.
+    for key in [b"l", b"j", b"h", b"h", b"k", b"k", b"l", b"l"].repeat(3) {
+        term.press(key);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    term.wait_for("all of the image", |seen| {
+        uploads(seen).last() == Some(&(3600, 2600)) && !status(seen).contains("loading")
+    });
+    let seen = term.seen();
+    let sent = &uploads(&seen)[zoomed..];
+    let pixels: u32 = sent.iter().map(|(w, h)| w * h).sum();
+    assert!(pixels <= 3600 * 2600 * 5 / 2, "{sent:?}");
+
+    // After that nothing has to be sent any more.
+    let before = uploads(&seen).len();
+    let placed = placements(&seen);
+    term.press(b"llll");
+    term.wait_for("the picture moved", |seen| placements(seen) > placed);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(uploads(&term.seen()).len(), before);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn a_neighbor_the_terminal_refuses_is_not_sent_again() {
+    let dir = folder("prefetch-refused");
+    plain_images(&dir, 2);
+    let mut term = Terminal::start_with_prefetch(dir, &["--mode", "kitty", "."], "direct");
+    term.wait_for("the next image sent ahead", |seen| {
+        uploads(seen) == [(1201, 800), (1202, 800)] && status(seen).contains("01.png")
+    });
+    // Its data is all there before the terminal says anything about it.
+    std::thread::sleep(Duration::from_millis(300));
+    let id = last_upload_id(&term.seen());
+    term.press(format!("\x1b_Gi={id};EBADPNG:bad\x1b\\").as_bytes());
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(uploads(&term.seen()).len(), 2);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn a_picture_put_up_zoomed_in_gets_sharp_on_its_own() {
+    let dir = folder("zoom-returned");
+    for n in 1..=2 {
+        wide_image(&dir.join(format!("{n:02}.bmp")));
+    }
+    let mut term = Terminal::start_with_prefetch(dir, &["--mode", "kitty", "."], "direct");
+    term.wait_for("the next image sent ahead", |seen| {
+        uploads(seen).iter().filter(|&&(w, _)| w > 2000).count() == 2
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let before = uploads(&term.seen()).len();
+    // The next image keeps the zoom, for which what was sent ahead won't do.
+    term.press(b"z1n");
+    term.wait_for("the visible part of the next image", |seen| {
+        status(seen).contains("02.bmp")
+            && matches!(
+                uploads(seen)[before..],
+                [.., (1300..1400, 850..900)] | [.., (3600, 2600)]
+            )
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn moving_on_while_the_visible_part_uploads_gets_what_is_visible_then() {
+    let dir = folder("zoom-moving");
+    wide_image(&dir.join("wide.bmp"));
+    let args = ["--mode", "kitty", "wide.bmp"];
+    let mut term = Terminal::start_with_prefetch(dir, &args, "direct");
+    term.wait_for_image("wide.bmp");
+
+    // It moves out of the part being sent, which is a tenth larger than the
+    // window's 1200 × 780 pixels.
+    let visible = |&(w, h): &(u32, u32)| (1300..1400).contains(&w) && (850..900).contains(&h);
+    term.pause_at(b",s=13");
+    term.press(b"1");
+    term.wait_until_paused();
+    term.press(b"llll");
+    term.resume();
+    term.wait_for("the part that is visible now, then more of it", |seen| {
+        let sent = uploads(seen);
+        let parts = sent.iter().filter(|size| visible(size)).count();
+        parts == 2 && sent.last().is_some_and(|&(w, _)| w > 1400)
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn zooming_into_a_file_that_has_changed_loads_all_of_it_again() {
+    let dir = folder("zoom-changed");
+    let path = dir.join("a.bmp");
+    let save = |color, age| {
+        let img = image::RgbImage::from_pixel(3600, 2600, image::Rgb(color));
+        img.save(&path).unwrap();
+        let time = std::time::SystemTime::now() - Duration::from_secs(age);
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    save([200, 30, 30], 60);
+    let args = ["--mode", "kitty", "a.bmp"];
+    let mut term = Terminal::start_with_prefetch(dir.clone(), &args, "direct");
+    term.wait_for_image("a.bmp");
+    let whole = *uploads(&term.seen()).last().unwrap();
+    let before = uploads(&term.seen()).len();
+
+    save([30, 30, 200], 30);
+    term.press(b"1");
+    term.wait_for("the new picture, then the visible part of it", |seen| {
+        matches!(uploads(seen)[before..], [again, (1300..1400, 850..900), ..] if again == whole)
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn neighbors_that_do_not_fit_are_not_sent_in_turns() {
+    let dir = folder("prefetch-room");
+    // The terminal has room for three of them.
+    for n in 1..=5 {
+        let img = image::RgbImage::from_pixel(2900 + n, 2900, image::Rgb([n as u8 * 20, 90, 160]));
+        img.save(dir.join(format!("{n:02}.bmp"))).unwrap();
+    }
+    let mut term = Terminal::start_with_prefetch(dir, &["--mode", "kitty", "."], "file");
+    let three = [(2901, 2900), (2902, 2900), (2903, 2900)];
+    term.wait_for("two neighbors sent ahead", |seen| uploads(seen) == three);
+    // Long enough to send several more.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(uploads(&term.seen()), three);
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn prefetching_goes_on_after_a_jump_leaves_a_prepared_neighbor_behind() {
+    let dir = folder("prefetch-left");
+    plain_images(&dir, 5);
+    // This one takes more than the terminal's buffer, so it can be held up.
+    let mut last = image::RgbImage::from_pixel(1206, 800, image::Rgb([60, 140, 80]));
+    image::imageops::replace(&mut last, &noise(400, 400), 400, 200);
+    last.save(dir.join("06.png")).unwrap();
+    let mut term = Terminal::start_with_prefetch(dir, &["--mode", "kitty", "."], "direct");
+    term.wait_for_image("01.png");
+    // By the time of the jump the third image is prepared, but not sent, as
+    // that waits for a pause between keys. It is no neighbor of the last one.
+    term.press(RIGHT);
+    term.wait_for_image("02.png");
+    std::thread::sleep(Duration::from_millis(100));
+    term.pause_at(b",s=1206,");
+    term.press(b"G");
+    term.wait_until_paused();
+    // The pause has been long enough by the time the image is there.
+    std::thread::sleep(Duration::from_millis(400));
+    term.resume();
+    term.wait_for_image("06.png");
+    term.wait_for("the image before it prefetched", |seen| {
+        uploads(seen).contains(&(1205, 800))
+    });
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn reloading_the_grid_reads_the_files_again() {
+    let dir = folder("grid-reload");
+    let path = dir.join("a.bmp");
+    // A file can change with neither its size nor its time showing it.
+    let time = std::time::SystemTime::now() - Duration::from_secs(60);
+    let save = |color| {
+        let img = image::RgbImage::from_pixel(400, 300, image::Rgb(color));
+        img.save(&path).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    save([200, 30, 30]);
+    let args = ["--mode", "kitty", "--grid", "."];
+    let mut term = Terminal::start_with(dir.clone(), &args, None, "file");
+    let shows = |seen: &[u8], rows: usize, color: [u8; 3]| {
+        uploads(seen).len() == rows
+            && placements(seen) >= rows
+            && std::fs::read(last_upload_file(seen))
+                .is_ok_and(|strip| strip.as_chunks::<3>().0.contains(&color))
+    };
+    term.wait_for("the thumbnail", |seen| shows(seen, 1, [200, 30, 30]));
+
+    save([30, 30, 200]);
+    term.press(b"r");
+    term.wait_for("the new thumbnail", |seen| shows(seen, 2, [30, 30, 200]));
+
+    term.press(b"q");
+    assert!(term.finish().0.success());
+}
+
+#[test]
+fn prefetching_goes_on_after_a_jump_interrupts_it() {
+    let dir = folder("prefetch-jump");
+    // Large enough that the jump comes while a neighbor is being prepared.
+    for n in 1..=6 {
+        let img = image::RgbImage::from_pixel(1500 + n, 1500, image::Rgb([n as u8 * 20, 90, 160]));
+        img.save(dir.join(format!("{n:02}.bmp"))).unwrap();
+    }
+    let mut term = Terminal::start_with_prefetch(dir, &["--mode", "kitty", "."], "file");
+    term.wait_for_image("01.bmp");
+    term.press(b"G");
+    term.wait_for_image("06.bmp");
+    // The neighbors of the last image are the first, the second and the fifth.
+    term.wait_for("the image before it prefetched", |seen| {
+        uploads(seen).contains(&(1505, 1500))
+    });
+    assert!(status(&term.seen()).contains("06.bmp"));
 
     term.press(b"q");
     assert!(term.finish().0.success());
