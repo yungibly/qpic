@@ -7,9 +7,10 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use image::{Rgb, RgbImage};
+use image::{DynamicImage, Rgb, RgbImage};
 
 use crate::files;
+use crate::pixels;
 use crate::view::Grid;
 
 /// Canvas background behind tile cards.
@@ -203,8 +204,8 @@ pub fn compose_row(
                             if !wanted() {
                                 return None;
                             }
-                            let thumb = img.thumbnail(inner_w, inner_h);
-                            Some(composite_over_card(&thumb))
+                            let thumb = pixels::resize(&img, inner_w, inner_h);
+                            Some(composite_over_card(thumb))
                         }));
                         res.ok().flatten()
                     })
@@ -236,28 +237,18 @@ pub fn compose_row(
 }
 
 /// Blends an image (including any transparency) onto the tile card color.
-fn composite_over_card(img: &image::DynamicImage) -> RgbImage {
+fn composite_over_card(img: DynamicImage) -> RgbImage {
     if !img.color().has_alpha() {
-        return img.to_rgb8();
+        return img.into_rgb8();
     }
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let [br, bg, bb] = CARD.0;
-    let mut out = RgbImage::new(w, h);
-    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
-        let a = src.0[3] as u32;
-        if a == 255 {
-            *dst = Rgb([src.0[0], src.0[1], src.0[2]]);
-        } else if a == 0 {
-            *dst = CARD;
-        } else {
-            let inv = 255 - a;
-            let blend = |fg: u8, bg: u8| ((fg as u32 * a + bg as u32 * inv + 127) / 255) as u8;
-            *dst = Rgb([
-                blend(src.0[0], br),
-                blend(src.0[1], bg),
-                blend(src.0[2], bb),
-            ]);
+    let rgba = img.into_rgba8();
+    let mut out = RgbImage::new(rgba.width(), rgba.height());
+    let pixels = out.as_chunks_mut::<3>().0.iter_mut();
+    for (dst, src) in pixels.zip(rgba.as_chunks::<4>().0) {
+        let a = src[3] as u16;
+        for c in 0..3 {
+            let sum = src[c] as u16 * a + CARD.0[c] as u16 * (255 - a);
+            dst[c] = ((sum + 127) / 255) as u8;
         }
     }
     out
@@ -265,32 +256,31 @@ fn composite_over_card(img: &image::DynamicImage) -> RgbImage {
 
 fn fill_rect(dst: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, fill: Rgb<u8>, border: Rgb<u8>) {
     let (dw, dh) = dst.dimensions();
-    let x1 = (x0 + w).min(dw);
+    let x1 = (x0 + w).min(dw) as usize;
     let y1 = (y0 + h).min(dh);
+    let x0 = (x0 as usize).min(x1);
     for y in y0..y1 {
-        let on_y = y == y0 || y + 1 == y1;
-        for x in x0..x1 {
-            let on_x = x == x0 || x + 1 == x1;
-            dst.put_pixel(x, y, if on_x || on_y { border } else { fill });
+        let row = y as usize * dw as usize;
+        match &mut dst.as_chunks_mut::<3>().0[row + x0..row + x1] {
+            [left, inner @ .., right] if y != y0 && y + 1 != y1 => {
+                inner.fill(fill.0);
+                (*left, *right) = (border.0, border.0);
+            }
+            edge => edge.fill(border.0),
         }
     }
 }
 
 fn blit(dst: &mut RgbImage, src: &RgbImage, ox: u32, oy: u32) {
-    let (dw, dh) = dst.dimensions();
-    let (sw, sh) = src.dimensions();
-    for y in 0..sh {
-        let dy = oy + y;
-        if dy >= dh {
-            break;
-        }
-        for x in 0..sw {
-            let dx = ox + x;
-            if dx >= dw {
-                break;
-            }
-            dst.put_pixel(dx, dy, *src.get_pixel(x, y));
-        }
+    let (stride, from) = (dst.width() as usize * 3, src.width() as usize * 3);
+    let start = (ox as usize * 3).min(stride);
+    let len = from.min(stride - start);
+    if len == 0 {
+        return;
+    }
+    let rows = dst.chunks_exact_mut(stride).skip(oy as usize);
+    for (dst, src) in rows.zip(src.chunks_exact(from)) {
+        dst[start..start + len].copy_from_slice(&src[..len]);
     }
 }
 
@@ -330,6 +320,58 @@ mod tests {
         assert_eq!(l.ensure_visible(0, 0), 0);
         assert_eq!(l.ensure_visible(vis * l.cols, 0), 1);
         assert_eq!(l.ensure_visible(0, 3), 0);
+    }
+
+    #[test]
+    fn transparency_blends_into_the_card() {
+        let rgba = |px| image::RgbaImage::from_pixel(5, 3, image::Rgba(px));
+        for a in 0..=255 {
+            let blended = composite_over_card(rgba([200, 7, 255, a]).into());
+            assert_eq!(blended.dimensions(), (5, 3));
+            for (c, &fg) in [200u32, 7, 255].iter().enumerate() {
+                let sum = fg * a as u32 + CARD.0[c] as u32 * (255 - a as u32);
+                assert_eq!(blended.get_pixel(4, 2).0[c] as u32, (sum + 127) / 255);
+            }
+        }
+        let gray = image::GrayImage::from_pixel(5, 3, image::Luma([9]));
+        assert_eq!(
+            *composite_over_card(gray.into()).get_pixel(4, 2),
+            Rgb([9; 3])
+        );
+    }
+
+    #[test]
+    fn cards_and_thumbnails_are_cut_off_at_the_edges() {
+        let [fill, border, picture] = [1, 2, 3].map(|v| Rgb([v; 3]));
+        let src = RgbImage::from_fn(4, 3, |x, y| Rgb([picture.0[0], x as u8, y as u8]));
+        for (x0, y0) in [(0, 0), (2, 1), (7, 5), (9, 7), (10, 8), (30, 30)] {
+            for (w, h) in [(0, 0), (1, 1), (1, 4), (5, 1), (2, 2), (6, 5)] {
+                let mut card = RgbImage::from_pixel(10, 8, BG);
+                fill_rect(&mut card, x0, y0, w, h, fill, border);
+                let (x1, y1) = ((x0 + w).min(10), (y0 + h).min(8));
+                for (x, y, px) in card.enumerate_pixels() {
+                    let want = if x < x0 || y < y0 || x >= x1 || y >= y1 {
+                        BG
+                    } else if x == x0 || y == y0 || x + 1 == x1 || y + 1 == y1 {
+                        border
+                    } else {
+                        fill
+                    };
+                    assert_eq!(*px, want, "({x}, {y}) of {w}×{h} at ({x0}, {y0})");
+                }
+            }
+            let mut strip = RgbImage::from_pixel(10, 8, BG);
+            blit(&mut strip, &src, x0, y0);
+            for (x, y, px) in strip.enumerate_pixels() {
+                let inside = x >= x0 && y >= y0 && x < x0 + 4 && y < y0 + 3;
+                let want = if inside {
+                    *src.get_pixel(x - x0, y - y0)
+                } else {
+                    BG
+                };
+                assert_eq!(*px, want, "({x}, {y}) at ({x0}, {y0})");
+            }
+        }
     }
 
     #[test]

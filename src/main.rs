@@ -6,6 +6,7 @@ mod grid;
 mod input;
 mod kitty;
 mod loader;
+mod pixels;
 mod term;
 mod view;
 

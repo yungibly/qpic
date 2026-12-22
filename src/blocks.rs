@@ -1,11 +1,13 @@
 //! The fallback for terminals without Kitty graphics: each cell shows two
 //! pixels, the top one as the foreground of "▀" and the bottom one as its background.
 
+use std::borrow::Cow;
 use std::io::Write;
 
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, GenericImageView};
 
 use crate::files;
+use crate::pixels;
 use crate::view::View;
 
 /// Top and bottom pixel of a cell; `None` is transparent or outside the image.
@@ -14,30 +16,35 @@ pub type Cell = [Option<[u8; 3]>; 2];
 /// The image at halving sizes, so a zoomed-out view samples a level close to
 /// its own scale instead of skipping over most pixels.
 pub struct Pyramid {
-    levels: Vec<RgbaImage>,
+    levels: Vec<DynamicImage>,
     sx: f64,
     sy: f64,
 }
 
 impl Pyramid {
-    pub fn new(img: &DynamicImage) -> Pyramid {
-        let base = files::cap(img, 4096, 16_000_000).to_rgba8();
-        let sx = base.width() as f64 / img.width().max(1) as f64;
-        let sy = base.height() as f64 / img.height().max(1) as f64;
+    pub fn new(img: DynamicImage) -> Pyramid {
+        let (w, h) = (img.width(), img.height());
+        let base = match files::cap(&img, 4096, 16_000_000) {
+            Cow::Owned(smaller) => smaller,
+            Cow::Borrowed(_) => img,
+        };
+        let base = pixels::into_8_bit(base);
+        let sx = base.width() as f64 / w.max(1) as f64;
+        let sy = base.height() as f64 / h.max(1) as f64;
         let mut levels = vec![base];
         loop {
             let last = levels.last().unwrap();
             if last.width() <= 1 && last.height() <= 1 {
                 break;
             }
-            let next = half(last);
+            let next = pixels::half(last);
             levels.push(next);
         }
         Pyramid { levels, sx, sy }
     }
 
     pub fn bytes(&self) -> u64 {
-        self.levels.iter().map(|l| l.as_raw().len() as u64).sum()
+        self.levels.iter().map(|l| l.as_bytes().len() as u64).sum()
     }
 
     /// `footprint` is how many original image pixels one screen sample covers.
@@ -87,26 +94,6 @@ impl Pyramid {
         };
         (rgba[3] >= 128).then_some([rgba[0], rgba[1], rgba[2]])
     }
-}
-
-fn half(src: &RgbaImage) -> RgbaImage {
-    let (w, h) = src.dimensions();
-    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
-    RgbaImage::from_fn(nw, nh, |x, y| {
-        let (x0, y0) = (2 * x, 2 * y);
-        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-        let p = [
-            src.get_pixel(x0, y0),
-            src.get_pixel(x1, y0),
-            src.get_pixel(x0, y1),
-            src.get_pixel(x1, y1),
-        ];
-        let mut out = [0u8; 4];
-        for (i, v) in out.iter_mut().enumerate() {
-            *v = ((p.iter().map(|q| q.0[i] as u32).sum::<u32>() + 2) / 4) as u8;
-        }
-        image::Rgba(out)
-    })
 }
 
 pub fn render(pyr: &Pyramid, view: &View) -> Vec<Cell> {
@@ -257,6 +244,7 @@ pub fn encode_rect(
 mod tests {
     use super::*;
     use crate::view::Grid;
+    use image::RgbaImage;
 
     #[test]
     fn palette() {
@@ -274,7 +262,7 @@ mod tests {
                 image::Rgba([0, 0, 255, 255])
             }
         }));
-        let pyr = Pyramid::new(&img);
+        let pyr = Pyramid::new(img);
         let grid = Grid {
             cols: 4,
             rows: 2,
@@ -286,6 +274,31 @@ mod tests {
         assert_eq!(cells.len(), 8);
         assert_eq!(cells[0], [Some([255, 0, 0]); 2]);
         assert_eq!(cells[3], [Some([0, 0, 255]); 2]);
+    }
+
+    #[test]
+    fn every_kind_of_image_renders_as_its_rgba_version() {
+        let rgb = image::RgbImage::from_fn(301, 203, |x, y| {
+            image::Rgb([(x * 7 + y) as u8, (y * 5) as u8, (x ^ y) as u8])
+        });
+        let rgb = DynamicImage::from(rgb);
+        let grid = Grid {
+            cols: 30,
+            rows: 12,
+            cw: 10.0,
+            ch: 20.0,
+        };
+        let cells = |img: DynamicImage| render(&Pyramid::new(img), &View::new(301, 203, grid));
+        let kinds = [
+            rgb.clone(),
+            rgb.to_luma8().into(),
+            rgb.to_luma_alpha8().into(),
+            rgb.to_rgb16().into(),
+        ];
+        for img in kinds {
+            let kind = img.color();
+            assert!(cells(img.to_rgba8().into()) == cells(img), "{kind:?}");
+        }
     }
 
     #[test]
