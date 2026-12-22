@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,12 +15,13 @@ use base64::engine::general_purpose::STANDARD;
 use crate::blocks::{self, Cell, Pyramid};
 use crate::ctl::{self, Command as CtlCommand, GridToggle};
 use crate::files::{self, Item, SortOrder};
-use crate::grid::Layout as GridLayout;
+use crate::grid::{Layout as GridLayout, RowSpec};
 use crate::input::{Button, Event, Key, Mouse, MouseKind, Parser};
 use crate::kitty::{self, Payload, Transport};
 use crate::loader::{Form, GridRowRequest, Loader, Reply, Request};
 use crate::term::{self, Tty, Waker};
 use crate::view::{Grid, Mode, Placement, View};
+use crate::watch::Watcher;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawMode {
@@ -70,6 +72,9 @@ const MAX_GRID_ROWS: usize = 16;
 const WATCH_INTERVAL: Duration = Duration::from_millis(350);
 /// Delay before retrying a freshly-modified watched file that failed mid-write.
 const WATCH_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// A watched file touched this recently may still be being written, without
+/// its times showing every change.
+const WATCH_FRESH: Duration = Duration::from_secs(3);
 
 const KEY_ZOOM: f64 = 1.25;
 const WHEEL_ZOOM: f64 = 1.12;
@@ -285,6 +290,10 @@ impl GridRowHeld {
 
 struct GridRowEntry {
     row: usize,
+    /// What the strip was made from: it is good for any row that has these
+    /// images in this shape.
+    paths: Vec<PathBuf>,
+    spec: RowSpec,
     mtimes: Vec<Option<SystemTime>>,
     held: GridRowHeld,
 }
@@ -405,6 +414,9 @@ struct App {
     out: Vec<u8>,
     backend: Backend,
     items: Vec<Item>,
+    /// Finds a path in `items`. Made when first needed, and kept up to date
+    /// from then on.
+    places: Option<HashMap<PathBuf, usize>>,
     /// Short display names for `items`, disambiguating duplicate basenames.
     names: Vec<String>,
     /// Active sort order (for cycling with `s`).
@@ -423,10 +435,16 @@ struct App {
     grid_placed: HashMap<usize, (u32, usize)>,
     /// Grid row currently being composited by the loader: `(serial, grid_row)`.
     grid_loading: Option<(u64, usize)>,
+    /// The files' modification times when the loader was asked for a row. One
+    /// that changes before the row is drawn has to be noticed.
+    grid_asked: HashMap<usize, Vec<Option<SystemTime>>>,
     /// Live watch / follow configuration.
     watch: WatchMode,
-    watch_dirs: Vec<PathBuf>,
+    watcher: Watcher,
     watch_next: Option<Instant>,
+    /// The modification time of the current image's file when it last failed
+    /// to load, so that watching doesn't keep trying a broken file.
+    watch_failed: Option<(usize, Option<SystemTime>)>,
     /// Retry once if a freshly-written watched image failed mid-save.
     reload_retry: Option<(usize, Instant)>,
     /// Live-streamed items from standard input (`--watch -` / `--follow -`).
@@ -435,6 +453,8 @@ struct App {
     ctl: Option<ctl::Server>,
     /// Marked image paths (toggled with `m`), preserved across sorts/reloads.
     marks: HashSet<PathBuf>,
+    /// How many of `items` are marked.
+    marked: usize,
     /// Whether `--pick` / `--out` picker mode is active.
     pick: bool,
     /// Confirmed picked paths when exiting `--pick` mode via `Enter`.
@@ -540,6 +560,7 @@ impl App {
                 prev: Vec::new(),
             },
             items,
+            places: None,
             names,
             sort: options.sort,
             index,
@@ -554,13 +575,16 @@ impl App {
             grid_rows: Vec::new(),
             grid_placed: HashMap::new(),
             grid_loading: None,
+            grid_asked: HashMap::new(),
             watch: options.watch,
-            watch_dirs: options.watch_dirs,
+            watcher: Watcher::new(options.watch_dirs),
             watch_next,
+            watch_failed: None,
             reload_retry: None,
             stdin_rx,
             ctl,
             marks: HashSet::new(),
+            marked: 0,
             pick: options.pick,
             picked: None,
             picture: Picture::Empty,
@@ -776,14 +800,7 @@ impl App {
             self.out.extend_from_slice(b"\x1b[16t");
         }
         self.view.set_grid(self.image_grid());
-        let new_layout = GridLayout::compute(self.image_grid(), self.items.len());
-        if new_layout != self.grid_layout {
-            self.grid_layout = new_layout;
-            self.clear_grid_cache();
-        }
-        self.grid_scroll = self
-            .grid_layout
-            .ensure_visible(self.index, self.grid_scroll);
+        let _ = self.refresh_grid(self.items.len());
         self.clear = true;
         self.dirty = true;
     }
@@ -1006,11 +1023,7 @@ impl App {
             Event::CellSize { w, h } if w > 0 && h > 0 && !self.ioctl_px => {
                 (self.cw, self.ch) = (w as f64, h as f64);
                 self.view.set_grid(self.image_grid());
-                let new_layout = GridLayout::compute(self.image_grid(), self.items.len());
-                if new_layout != self.grid_layout {
-                    self.grid_layout = new_layout;
-                    self.clear_grid_cache();
-                }
+                self.refresh_grid(self.items.len())?;
                 self.clear = true;
                 self.dirty = true;
             }
@@ -1107,9 +1120,7 @@ impl App {
                     self.dirty = true;
                 }
                 Key::Tab => self.enter_grid()?,
-                Key::Char('r') => {
-                    self.watch_poll()?;
-                }
+                Key::Char('r') => self.rescan()?,
                 Key::Char('i') => {
                     self.status = !self.status;
                     self.view.set_grid(self.image_grid());
@@ -1209,9 +1220,7 @@ impl App {
                     self.dirty = true;
                 }
                 Key::Tab => self.exit_grid(false)?,
-                Key::Char('r') => {
-                    self.watch_poll()?;
-                }
+                Key::Char('r') => self.rescan()?,
                 Key::Char('i') => {
                     self.status = !self.status;
                     self.clear = true;
@@ -1269,11 +1278,7 @@ impl App {
             Key::Char('s') => self.cycle_sort()?,
             Key::Char('i') => {
                 self.status = !self.status;
-                let new_layout = GridLayout::compute(self.image_grid(), self.items.len());
-                if new_layout != self.grid_layout {
-                    self.grid_layout = new_layout;
-                    self.clear_grid_cache();
-                }
+                self.refresh_grid(self.items.len())?;
                 self.clear = true;
             }
             _ => {}
@@ -1298,7 +1303,17 @@ impl App {
         if !self.marks.remove(&path) {
             self.marks.insert(path);
         }
+        self.count_marks();
         self.dirty = true;
+    }
+
+    fn count_marks(&mut self) {
+        self.marked = if self.marks.is_empty() {
+            0
+        } else {
+            let marked = |it: &&Item| self.marks.contains(&it.path);
+            self.items.iter().filter(marked).count()
+        };
     }
 
     fn confirm_pick(&mut self) {
@@ -1332,10 +1347,7 @@ impl App {
         self.cancel_load()?;
         self.zoom_upgrade_at = None;
         self.view_mode = ViewMode::Grid;
-        self.grid_layout = GridLayout::compute(self.image_grid(), self.items.len());
-        self.grid_scroll = self
-            .grid_layout
-            .ensure_visible(self.index, self.grid_scroll);
+        self.refresh_grid(self.items.len())?;
         self.message = None;
         self.clear = true;
         self.dirty = true;
@@ -1365,7 +1377,7 @@ impl App {
 
     fn reload(&mut self) -> io::Result<()> {
         if self.watch != WatchMode::Off {
-            self.watch_poll()?;
+            self.rescan()?;
         }
         if self.items.is_empty() {
             return Ok(());
@@ -1456,28 +1468,25 @@ impl App {
     fn replace_items(&mut self, items: Vec<Item>, grid: Option<bool>) -> Result<String, String> {
         let _ = self.cancel_load();
         let _ = self.cancel_grid_load();
-        self.loader.abandon_prefetch();
-        self.prefetching = None;
-        self.ready_prefetch = None;
-        self.prefetch_failed.clear();
         self.zoom_upgrade_at = None;
-        self.reload_retry = None;
-        if let Picture::Ready(entry) = std::mem::replace(&mut self.picture, Picture::Empty) {
-            self.discard(entry);
-        }
-        for entry in std::mem::take(&mut self.cache) {
-            self.discard(entry);
-        }
-        self.clear_grid_cache();
-
-        self.items = items;
-        if self.sort != SortOrder::Default {
-            files::sort_items(&mut self.items, self.sort);
-        }
+        let old = std::mem::replace(&mut self.items, items);
+        files::sort_items(&mut self.items, self.sort);
         self.names = files::display_names(&self.items);
+        self.count_marks();
+
+        // Images that are in the new list too can be shown without loading.
+        let picture = std::mem::replace(&mut self.picture, Picture::Empty);
+        self.retire(picture);
+        let places = files::places(&self.items);
+        self.places = None;
+        let _ = self.remap_indices(|i| places.get(&old.get(i)?.path).copied());
+        self.places = Some(places);
+        self.watcher.forget();
+
         self.index = 0;
-        self.grid_layout = GridLayout::compute(self.image_grid(), self.items.len());
         self.grid_scroll = 0;
+        let _ = self.refresh_grid(0);
+        self.drop_changed_grid_rows();
         self.message = None;
         if let Some(use_grid) = grid {
             self.view_mode = if use_grid {
@@ -1494,7 +1503,7 @@ impl App {
         if !self.items.is_empty() {
             if self.view_mode == ViewMode::Grid {
                 self.step_grid_load();
-            } else {
+            } else if !self.show_cached() {
                 self.start_load();
             }
         }
@@ -1502,66 +1511,104 @@ impl App {
     }
 
     fn append_items(&mut self, incoming: Vec<Item>, focus: bool) -> Result<String, String> {
-        let was_empty = self.items.is_empty();
-        let mut first_added: Option<usize> = None;
-        let mut changed = false;
+        let old_len = self.items.len();
+        let mut target: Option<usize> = None;
+        let mut recaptioned = false;
+        let places = self
+            .places
+            .get_or_insert_with(|| files::places(&self.items));
         for item in incoming {
-            if let Some(pos) = self.items.iter().position(|it| it.path == item.path) {
-                if item.caption.is_some() && self.items[pos].caption != item.caption {
-                    self.items[pos].caption = item.caption;
-                    changed = true;
+            let pos = match places.get(&item.path) {
+                Some(&pos) => {
+                    if item.caption.is_some() && self.items[pos].caption != item.caption {
+                        self.items[pos].caption = item.caption;
+                        recaptioned = true;
+                    }
+                    pos
                 }
-                if first_added.is_none() {
-                    first_added = Some(pos);
+                None => {
+                    let pos = self.items.len();
+                    places.insert(item.path.clone(), pos);
+                    self.items.push(item);
+                    pos
                 }
-            } else {
-                let pos = self.items.len();
-                self.items.push(item);
-                if first_added.is_none() {
-                    first_added = Some(pos);
-                }
-                changed = true;
-            }
+            };
+            target.get_or_insert(pos);
         }
-        if !changed && !focus {
+        let added = self.items.len() > old_len;
+        if !added && !recaptioned && !focus {
             return Ok(format!("{} images", self.items.len()));
         }
-        let target_path = first_added.and_then(|i| self.items.get(i).map(|it| it.path.clone()));
-        let current_path = self.items.get(self.index).map(|it| it.path.clone());
-        let old_paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
-        if self.sort != SortOrder::Default {
-            files::sort_items(&mut self.items, self.sort);
+        let mut same = old_len;
+        if let Some(moved) = files::sort_items(&mut self.items, self.sort) {
+            same = unmoved(&moved);
+            let _ = self.remap_indices(|i| moved.get(i).copied());
+            self.index = moved[self.index];
+            target = target.map(|i| moved[i]);
+            self.clear = true;
         }
-        self.names = files::display_names(&self.items);
-        self.remap_indices(&old_paths);
-        if was_empty {
+        if same < old_len {
+            self.names = files::display_names(&self.items);
+        } else {
+            files::extend_names(&mut self.names, &self.items);
+        }
+        self.count_marks();
+        // A file caught half written may be whole by now.
+        self.prefetch_failed.clear();
+        if old_len == 0 {
             self.index = 0;
-        } else if focus
-            && let Some(tp) = target_path
-            && let Some(pos) = self.items.iter().position(|it| it.path == tp)
-        {
-            self.index = pos;
-        } else if let Some(cp) = current_path
-            && let Some(pos) = self.items.iter().position(|it| it.path == cp)
-        {
-            self.index = pos;
+            self.clear = true;
+        } else if focus && let Some(target) = target {
+            self.index = target;
         }
-        self.grid_layout = GridLayout::compute(self.image_grid(), self.items.len());
-        self.grid_scroll = self
-            .grid_layout
-            .ensure_visible(self.index, self.grid_scroll);
-        self.clear_grid_cache();
-        self.clear = true;
+        let _ = self.refresh_grid(same);
+        if self.watch == WatchMode::Off {
+            self.drop_changed_grid_rows();
+        }
+        // The names in an error message may have got longer or shorter.
+        self.clear |= matches!(self.picture, Picture::Failed { .. });
         self.dirty = true;
         if !self.items.is_empty() {
             if self.view_mode == ViewMode::Grid {
-                let _ = self.cancel_grid_load();
                 self.step_grid_load();
-            } else if was_empty || focus {
+            } else if old_len == 0 || focus {
                 let _ = self.select();
             }
         }
         Ok(format!("{} images", self.items.len()))
+    }
+
+    /// Takes the images at the given places, in order, off the list.
+    fn remove_items(&mut self, gone: &[usize]) -> io::Result<()> {
+        let mut left = 0;
+        let mut gone_next = gone.iter().peekable();
+        let place: Vec<Option<usize>> = (0..self.items.len())
+            .map(|i| {
+                if gone_next.next_if_eq(&&i).is_some() {
+                    return None;
+                }
+                left += 1;
+                Some(left - 1)
+            })
+            .collect();
+        let mut kept = place.iter().map(Option::is_some);
+        self.items.retain(|_| kept.next().unwrap_or(true));
+        self.names = files::display_names(&self.items);
+        self.count_marks();
+        self.remap_indices(|i| *place.get(i)?)?;
+        let selected = place[self.index];
+        self.index = selected.unwrap_or_else(|| self.index.min(self.items.len().saturating_sub(1)));
+        self.refresh_grid(gone.first().copied().unwrap_or(0))?;
+        self.clear = true;
+        self.dirty = true;
+        if self.items.is_empty() {
+            self.cancel_load()?;
+            self.cancel_grid_load()?;
+            self.picture = Picture::Empty;
+        } else if self.view_mode == ViewMode::Single && selected.is_none() {
+            self.select()?;
+        }
+        Ok(())
     }
 
     fn focus_target(&mut self, target: &str) -> Result<String, String> {
@@ -1575,17 +1622,23 @@ impl App {
             Some(n - 1)
         } else {
             let target_path = PathBuf::from(target);
-            let canon = std::fs::canonicalize(&target_path).ok();
-            self.items.iter().enumerate().position(|(i, it)| {
+            let named = self.items.iter().enumerate().position(|(i, it)| {
                 it.path == target_path
                     || self.names.get(i).is_some_and(|n| n == target)
                     || it
                         .path
                         .file_name()
                         .is_some_and(|f| f.to_string_lossy() == target)
-                    || canon
-                        .as_ref()
-                        .is_some_and(|c| std::fs::canonicalize(&it.path).ok().as_ref() == Some(c))
+            });
+            // Otherwise it may be the same file by another path. That takes
+            // longer to find out, so one with the same name goes first.
+            named.or_else(|| {
+                let canon = std::fs::canonicalize(&target_path).ok()?;
+                let same = |it: &Item| std::fs::canonicalize(&it.path).is_ok_and(|c| c == canon);
+                self.items
+                    .iter()
+                    .position(|it| it.path.file_name() == canon.file_name() && same(it))
+                    .or_else(|| self.items.iter().position(same))
             })
         };
         let Some(idx) = found else {
@@ -1605,37 +1658,60 @@ impl App {
         Ok(self.file_name(idx).to_string())
     }
 
-    /// Remaps `picture` and `cache` entry indices after `self.items` changes order.
-    fn remap_indices(&mut self, old_paths: &[PathBuf]) {
-        let mut new_index_of: HashMap<PathBuf, usize> = HashMap::with_capacity(self.items.len());
-        for (i, it) in self.items.iter().enumerate() {
-            new_index_of.insert(it.path.clone(), i);
-        }
-        if let Picture::Ready(entry) = &mut self.picture {
-            if let Some(old_path) = old_paths.get(entry.index)
-                && let Some(&new_idx) = new_index_of.get(old_path)
-            {
-                entry.index = new_idx;
-            } else if let Picture::Ready(old) = std::mem::replace(&mut self.picture, Picture::Empty)
-            {
-                self.discard(old);
-            }
-        }
-        let old_cache = std::mem::take(&mut self.cache);
-        for mut entry in old_cache {
-            if let Some(old_path) = old_paths.get(entry.index)
-                && let Some(&new_idx) = new_index_of.get(old_path)
-            {
-                entry.index = new_idx;
-                self.cache.push(entry);
-            } else {
-                self.discard(entry);
-            }
+    /// Follows every image to its new place after the list changed. `place`
+    /// gives it for an old one, or `None` if the image is gone.
+    fn remap_indices(&mut self, place: impl Fn(usize) -> Option<usize>) -> io::Result<()> {
+        if self.uploads.front().is_some_and(Upload::is_prefetch) {
+            self.pause_prefetch_upload()?;
         }
         self.loader.abandon_prefetch();
         self.prefetching = None;
         self.ready_prefetch = None;
         self.prefetch_failed.clear();
+        self.watch_failed = None;
+        self.reload_retry = self
+            .reload_retry
+            .and_then(|(index, at)| Some((place(index)?, at)));
+        if let Some(loading) = &mut self.loading {
+            match place(loading.index) {
+                Some(index) => loading.index = index,
+                None => self.cancel_load()?,
+            }
+        }
+        match std::mem::replace(&mut self.picture, Picture::Empty) {
+            Picture::Ready(mut entry) => match place(entry.index) {
+                Some(index) => {
+                    entry.index = index;
+                    self.picture = Picture::Ready(entry);
+                }
+                None => self.discard(entry),
+            },
+            Picture::Failed { index, error } => {
+                if let Some(index) = place(index) {
+                    self.picture = Picture::Failed { index, error };
+                }
+            }
+            Picture::Empty => {}
+        }
+        for mut entry in std::mem::take(&mut self.cache) {
+            match place(entry.index) {
+                Some(index) => {
+                    entry.index = index;
+                    self.cache.push(entry);
+                }
+                None => self.discard(entry),
+            }
+        }
+        if let Some(places) = &mut self.places {
+            places.retain(|_, index| match place(*index) {
+                Some(new) => {
+                    *index = new;
+                    true
+                }
+                None => false,
+            });
+        }
+        Ok(())
     }
 
     /// Drains any newly streamed paths from live standard input (`--watch -` / `--follow -`).
@@ -1643,12 +1719,14 @@ impl App {
         let mut arrived = Vec::new();
         if let Some(rx) = &self.stdin_rx {
             while let Ok(item) = rx.try_recv() {
-                if item.path.is_dir() {
-                    if let Ok(list) = files::list_dir(&item.path, self.sort) {
-                        arrived.extend(list);
+                match std::fs::metadata(&item.path) {
+                    Ok(meta) if meta.is_dir() => {
+                        if let Ok(list) = files::list_dir(&item.path, self.sort) {
+                            arrived.extend(list);
+                        }
                     }
-                } else if item.path.exists() {
-                    arrived.push(item);
+                    Ok(_) => arrived.push(item),
+                    Err(_) => {}
                 }
             }
         }
@@ -1659,98 +1737,49 @@ impl App {
         Ok(())
     }
 
+    /// Goes through everything in the watched folders again.
+    fn rescan(&mut self) -> io::Result<()> {
+        self.watcher.forget();
+        self.watch_failed = None;
+        self.watch_poll()
+    }
+
     /// Polls watched directories for added/removed files and checks existing
     /// files for in-place modifications.
     fn watch_poll(&mut self) -> io::Result<()> {
-        // 1. Scan watched directories for added/removed images.
-        if !self.watch_dirs.is_empty() {
-            let mut found = Vec::new();
-            let mut found_set: HashSet<PathBuf> = HashSet::new();
-            for dir in &self.watch_dirs {
-                if let Ok(entries) = files::list_dir(dir, self.sort) {
-                    for it in entries {
-                        let non_empty = std::fs::metadata(&it.path)
-                            .map(|m| m.len() > 0)
-                            .unwrap_or(false);
-                        if non_empty && found_set.insert(it.path.clone()) {
-                            found.push(it);
-                        }
-                    }
+        // 1. Look for added/removed images in watched directories.
+        let changes = self.watcher.look(&self.items, &mut self.places);
+        if !changes.gone.is_empty() {
+            self.remove_items(&changes.gone)?;
+        }
+        let added = changes.added;
+        if !added.is_empty() {
+            // Pick the newest added image when following.
+            let mut newest = added.last().unwrap().path.clone();
+            let mut newest_time = std::fs::metadata(&newest).and_then(|m| m.modified()).ok();
+            for it in &added {
+                let t = std::fs::metadata(&it.path).and_then(|m| m.modified()).ok();
+                if t > newest_time {
+                    newest_time = t;
+                    newest = it.path.clone();
                 }
             }
-
-            let existing: HashSet<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
-            let added: Vec<Item> = found
-                .iter()
-                .filter(|it| !existing.contains(&it.path))
-                .cloned()
-                .collect();
-            let removed_any = self.items.iter().any(|it| {
-                self.watch_dirs
-                    .iter()
-                    .any(|d| it.path.parent() == Some(d.as_path()))
-                    && !found_set.contains(&it.path)
-            });
-
-            if removed_any {
-                let was_selected = self.items.get(self.index).map(|it| it.path.clone());
-                let old_paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
-                self.items.retain(|it| {
-                    let in_watched = self
-                        .watch_dirs
-                        .iter()
-                        .any(|d| it.path.parent() == Some(d.as_path()));
-                    !in_watched || found_set.contains(&it.path)
-                });
-                self.names = files::display_names(&self.items);
-                self.remap_indices(&old_paths);
-                self.index = was_selected
-                    .and_then(|p| self.items.iter().position(|it| it.path == p))
-                    .unwrap_or_else(|| self.index.min(self.items.len().saturating_sub(1)));
-                self.grid_layout = GridLayout::compute(self.image_grid(), self.items.len());
-                self.grid_scroll = self
-                    .grid_layout
-                    .ensure_visible(self.index, self.grid_scroll);
-                self.clear_grid_cache();
-                self.clear = true;
-                self.dirty = true;
-                if self.items.is_empty() {
-                    self.cancel_load()?;
-                    self.cancel_grid_load()?;
-                    self.picture = Picture::Empty;
-                } else if self.view_mode == ViewMode::Single && self.shown() != Some(self.index) {
+            let was_empty = self.items.is_empty();
+            let follow = self.watch == WatchMode::Follow;
+            let _ = self.append_items(added, false);
+            if follow
+                && !was_empty
+                && let Some(pos) = self.places.as_ref().and_then(|p| p.get(&newest).copied())
+            {
+                self.index = pos;
+                if self.view_mode == ViewMode::Grid {
+                    self.grid_scroll = self
+                        .grid_layout
+                        .ensure_visible(self.index, self.grid_scroll);
+                    self.clear = true;
+                    self.dirty = true;
+                } else {
                     self.select()?;
-                }
-            }
-
-            if !added.is_empty() {
-                // Pick the newest added image when following.
-                let mut newest = added.last().unwrap().path.clone();
-                let mut newest_time = std::fs::metadata(&newest).and_then(|m| m.modified()).ok();
-                for it in &added {
-                    let t = std::fs::metadata(&it.path).and_then(|m| m.modified()).ok();
-                    if t > newest_time {
-                        newest_time = t;
-                        newest = it.path.clone();
-                    }
-                }
-                let was_empty = self.items.is_empty();
-                let follow = self.watch == WatchMode::Follow;
-                let _ = self.append_items(added, false);
-                if follow
-                    && !was_empty
-                    && let Some(pos) = self.items.iter().position(|it| it.path == newest)
-                {
-                    self.index = pos;
-                    if self.view_mode == ViewMode::Grid {
-                        self.grid_scroll = self
-                            .grid_layout
-                            .ensure_visible(self.index, self.grid_scroll);
-                        self.clear = true;
-                        self.dirty = true;
-                    } else {
-                        self.select()?;
-                    }
                 }
             }
         }
@@ -1774,50 +1803,33 @@ impl App {
 
         // 3. Reload the currently displayed single image in place if modified.
         if self.view_mode == ViewMode::Single && self.loading.is_none() && self.load_at.is_none() {
-            let cur_mod = self.modified(self.index);
-            let non_empty = std::fs::metadata(&self.items[self.index].path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
+            let meta = std::fs::metadata(&self.items[self.index].path).ok();
+            let non_empty = meta.as_ref().is_some_and(|m| m.len() > 0);
+            let cur_mod = meta.as_ref().and_then(|m| m.modified().ok());
             let changed = non_empty
                 && match &self.picture {
                     Picture::Ready(e) if e.index == self.index => cur_mod != e.modified,
                     Picture::Failed { index, .. } if *index == self.index => cur_mod.is_some(),
                     _ => false,
                 };
-            if changed {
+            // Trying a broken file again only helps if something was done to it
+            // since, which may be no more than a change of permissions.
+            let hopeless = self.watch_failed == Some((self.index, cur_mod))
+                && meta.is_some_and(|m| {
+                    let touched = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+                    let age = (SystemTime::UNIX_EPOCH + touched).elapsed();
+                    age.is_ok_and(|age| age > WATCH_FRESH)
+                });
+            if changed && !hopeless {
                 self.retries = 0;
                 self.start_load_with(false, None, true);
             }
         }
 
         // 4. Invalidate any cached grid row whose files changed on disk.
-        if self.view_mode == ViewMode::Grid {
-            let cols = self.grid_layout.cols.max(1);
-            let mut r = 0;
-            let mut invalidated = false;
-            while r < self.grid_rows.len() {
-                let row_idx = self.grid_rows[r].row;
-                let first = row_idx * cols;
-                let last = (first + cols).min(self.items.len());
-                let cur_mtimes: Vec<Option<SystemTime>> =
-                    (first..last).map(|idx| self.modified(idx)).collect();
-                if cur_mtimes != self.grid_rows[r].mtimes {
-                    let old = self.grid_rows.remove(r);
-                    self.grid_placed.remove(&old.row);
-                    if let (Backend::Kitty { stale, .. }, Some(id)) =
-                        (&mut self.backend, old.held.kitty_id())
-                    {
-                        stale.push(id);
-                    }
-                    invalidated = true;
-                } else {
-                    r += 1;
-                }
-            }
-            if invalidated {
-                self.dirty = true;
-                self.step_grid_load();
-            }
+        if self.view_mode == ViewMode::Grid && self.drop_changed_grid_rows() {
+            self.dirty = true;
+            self.step_grid_load();
         }
         Ok(())
     }
@@ -1842,45 +1854,17 @@ impl App {
             return Ok(());
         }
         self.sort = self.sort.cycle();
-        let current_path = self.items[self.index].path.clone();
-        let old_paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
-
-        files::sort_items(&mut self.items, self.sort);
-        self.names = files::display_names(&self.items);
-
-        let mut new_index_of: HashMap<&PathBuf, usize> = HashMap::with_capacity(self.items.len());
-        for (i, it) in self.items.iter().enumerate() {
-            new_index_of.insert(&it.path, i);
-        }
-        self.index = new_index_of.get(&current_path).copied().unwrap_or(0);
-
-        // Remap in-memory picture and cache indices to the new ordering.
-        if let Picture::Ready(entry) = &mut self.picture
-            && let Some(old_path) = old_paths.get(entry.index)
-            && let Some(&new_idx) = new_index_of.get(old_path)
-        {
-            entry.index = new_idx;
-        }
-        for entry in &mut self.cache {
-            if let Some(old_path) = old_paths.get(entry.index)
-                && let Some(&new_idx) = new_index_of.get(old_path)
-            {
-                entry.index = new_idx;
+        if let Some(moved) = files::sort_items(&mut self.items, self.sort) {
+            self.names = files::display_names(&self.items);
+            self.remap_indices(|i| moved.get(i).copied())?;
+            self.index = moved[self.index];
+            self.refresh_grid(unmoved(&moved))?;
+            self.drop_changed_grid_rows();
+            if self.view_mode == ViewMode::Grid {
+                self.step_grid_load();
             }
+            self.clear = true;
         }
-        self.loader.abandon_prefetch();
-        self.prefetching = None;
-        self.ready_prefetch = None;
-        self.prefetch_failed.clear();
-        self.clear_grid_cache();
-        self.grid_scroll = self
-            .grid_layout
-            .ensure_visible(self.index, self.grid_scroll);
-        if self.view_mode == ViewMode::Grid {
-            self.cancel_grid_load()?;
-            self.step_grid_load();
-        }
-        self.clear = true;
         self.set_notice(format!("sorted: {}", self.sort.label()));
         Ok(())
     }
@@ -1913,9 +1897,7 @@ impl App {
     /// When an image's file last changed, if the file is still there. An
     /// image in the terminal is only good while this stays the same.
     fn modified(&self, index: usize) -> Option<SystemTime> {
-        std::fs::metadata(&self.items[index].path)
-            .and_then(|m| m.modified())
-            .ok()
+        modified(&self.items[index].path)
     }
 
     /// The image on screen, which isn't the selected one while that loads.
@@ -2406,6 +2388,8 @@ impl App {
             .iter()
             .map(|it| it.path.clone())
             .collect();
+        let mtimes = paths.iter().map(|path| modified(path)).collect();
+        self.grid_asked.insert(row, mtimes);
         let (transport, blocks) = match self.backend {
             Backend::Kitty { transport, .. } => (transport, false),
             Backend::Blocks { .. } => (Transport::Direct, true),
@@ -2462,6 +2446,85 @@ impl App {
         }
     }
 
+    /// Lays out the grid again after the window or the list changed, the list
+    /// other than in its first `same` images. Strips that still have the right
+    /// images in them stay, whichever row they are for now.
+    fn refresh_grid(&mut self, same: usize) -> io::Result<()> {
+        let layout = GridLayout::compute(self.image_grid(), self.items.len());
+        let old = std::mem::replace(&mut self.grid_layout, layout);
+        let scroll = layout.ensure_visible(self.index, self.grid_scroll);
+        let reshaped = layout
+            != GridLayout {
+                count: layout.count,
+                total_rows: layout.total_rows,
+                ..old
+            };
+        if reshaped || scroll != self.grid_scroll {
+            self.grid_scroll = scroll;
+            self.clear |= self.view_mode == ViewMode::Grid;
+        }
+
+        let (cols, spec) = (layout.cols.max(1), layout.row_spec());
+        // A strip on its way is for a row by number.
+        let still_right = |row: usize| spec == old.row_spec() && (row + 1) * cols <= same;
+        let loading = self.grid_loading.map(|(_, row)| row);
+        let uploading = self.uploads.front().and_then(|up| match up.target {
+            UploadTarget::GridRow { row } => Some(row),
+            _ => None,
+        });
+        if !loading.into_iter().chain(uploading).all(still_right) {
+            self.cancel_grid_load()?;
+        }
+
+        for mut entry in std::mem::take(&mut self.grid_rows) {
+            let matches = |tiles: &[Item]| tiles.iter().map(|it| &it.path).eq(&entry.paths);
+            let row = if entry.spec != spec {
+                None
+            } else if self.items.chunks(cols).nth(entry.row).is_some_and(matches) {
+                Some(entry.row)
+            } else {
+                self.items.chunks(cols).position(matches)
+            };
+            match row {
+                Some(row) if !self.grid_rows.iter().any(|e| e.row == row) => {
+                    if row != entry.row
+                        && let Some((id, _)) = self.grid_placed.remove(&entry.row)
+                        && let Backend::Kitty { hidden, .. } = &mut self.backend
+                    {
+                        hidden.push(id);
+                    }
+                    entry.row = row;
+                    self.grid_rows.push(entry);
+                }
+                _ => self.free_grid_row(entry),
+            }
+        }
+        Ok(())
+    }
+
+    fn free_grid_row(&mut self, entry: GridRowEntry) {
+        self.grid_placed.remove(&entry.row);
+        if let (Backend::Kitty { stale, .. }, Some(id)) = (&mut self.backend, entry.held.kitty_id())
+        {
+            stale.push(id);
+        }
+    }
+
+    /// Drops the strips with an image in them whose file has changed. Returns
+    /// whether there were any.
+    fn drop_changed_grid_rows(&mut self) -> bool {
+        let before = self.grid_rows.len();
+        for entry in std::mem::take(&mut self.grid_rows) {
+            let modified = entry.paths.iter().map(|path| modified(path));
+            if modified.eq(entry.mtimes.iter().copied()) {
+                self.grid_rows.push(entry);
+            } else {
+                self.free_grid_row(entry);
+            }
+        }
+        self.grid_rows.len() < before
+    }
+
     fn cache_grid_row(&mut self, row: usize, held: GridRowHeld) {
         if let Some(pos) = self.grid_rows.iter().position(|e| e.row == row) {
             let old = self.grid_rows.remove(pos);
@@ -2475,8 +2538,14 @@ impl App {
         let cols = self.grid_layout.cols.max(1);
         let first = row * cols;
         let last = (first + cols).min(self.items.len());
-        let mtimes: Vec<Option<SystemTime>> = (first..last).map(|i| self.modified(i)).collect();
-        self.grid_rows.push(GridRowEntry { row, mtimes, held });
+        let tiles = self.items[first..last].iter();
+        self.grid_rows.push(GridRowEntry {
+            row,
+            paths: tiles.map(|it| it.path.clone()).collect(),
+            mtimes: self.grid_asked.remove(&row).unwrap_or_default(),
+            spec: self.grid_layout.row_spec(),
+            held,
+        });
         while self.grid_rows.len() > MAX_GRID_ROWS {
             let start = self.grid_scroll;
             let end = start + self.grid_layout.visible_rows;
@@ -2817,6 +2886,7 @@ impl App {
             return;
         };
         let index = loading.index;
+        self.watch_failed = Some((index, loading.modified));
         self.log(format_args!(
             "failed {}: {error}",
             self.items[index].path.display()
@@ -3464,22 +3534,12 @@ impl App {
                 left += &format!("   {}/{}", self.index + 1, self.items.len());
             }
         }
-        let cur_marked = self
-            .items
-            .get(self.index)
-            .is_some_and(|it| self.marks.contains(&it.path));
-        if cur_marked || !self.marks.is_empty() {
-            let count = self
-                .items
-                .iter()
-                .filter(|it| self.marks.contains(&it.path))
-                .count();
-            if count > 0 {
-                if cur_marked {
-                    left += &format!("   [★ {count}]");
-                } else {
-                    left += &format!("   ★{count}");
-                }
+        if self.marked > 0 {
+            let count = self.marked;
+            if self.marks.contains(&self.items[self.index].path) {
+                left += &format!("   [★ {count}]");
+            } else {
+                left += &format!("   ★{count}");
             }
         }
         if self.pick {
@@ -3501,8 +3561,9 @@ impl App {
     }
 
     fn draw_waiting(&self, out: &mut Vec<u8>) {
-        let line = match self.watch_dirs.as_slice() {
-            [only] => format!("Waiting for images in {}…", only.display()),
+        let mut folders = self.watcher.paths();
+        let line = match (folders.next(), folders.next()) {
+            (Some(only), None) => format!("Waiting for images in {}…", only.display()),
             _ => "Waiting for images…".to_string(),
         };
         self.draw_lines(out, &[line]);
@@ -3579,6 +3640,18 @@ impl App {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// How many images at the start of a list stayed put when it was sorted.
+fn unmoved(moved: &[usize]) -> usize {
+    let mut places = moved.iter().enumerate();
+    places
+        .position(|(old, &new)| old != new)
+        .unwrap_or(moved.len())
 }
 
 /// Whether `region` `(x, y, w, h)` covers the entire source rectangle of `pl`.
